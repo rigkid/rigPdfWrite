@@ -1,0 +1,29 @@
+{
+  "name": "rigPdf",
+  "url": "https://github.com/rigkid/rigPdf.git",
+  "ref": "main",
+  "version": "0.1.0",
+  "author": "Rigkid",
+  "license": "MIT Rigkid Contributors",
+  "description": "PDF emit from CPage / paths / text (PDF-Writer). Leaf IO - no Hummus types on components. Optional ImVarFont varfont_core (+ FreeType, optional system HarfBuzz) for shaped CText.",
+  "dependencies": [
+    {
+      "name": "rigComponent",
+      "url": "https://github.com/rigkid/rigComponent.git",
+      "ref": "main"
+    },
+    {
+      "name": "rigProject",
+      "url": "https://github.com/rigkid/rigProject.git",
+      "ref": "main"
+    },
+    {
+      "name": "rigColorspace",
+      "url": "https://github.com/rigkid/rigColorspace.git",
+      "ref": "main"
+    }
+  ],
+  "include_paths": [
+    "src"
+  ]
+}

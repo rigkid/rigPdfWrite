@@ -1,0 +1,1036 @@
+#include "PdfEmit.h"
+
+#include "CAssetRef.h"
+#include "CColor.h"
+#include "CDrawStyle.h"
+#include "CEllipse.h"
+#include "CLayer.h"
+#include "CLine.h"
+#include "CPage.h"
+#include "CPath.h"
+#include "CProject.h"
+#include "CRectangle.h"
+#include "CRelationship.h"
+#include "CText.h"
+#include "CTransform.h"
+#include "ecs/MEcs.h"
+
+#include "AbstractContentContext.h"
+#include "DictionaryContext.h"
+#include "DocumentContextExtenderAdapter.h"
+#include "InfoDictionary.h"
+#include "ObjectsContext.h"
+#include "PDFPage.h"
+#include "PDFRectangle.h"
+#include "PDFStream.h"
+#include "PDFTextString.h"
+#include "PDFUsedFont.h"
+#include "PDFWriter.h"
+#include "PageContentContext.h"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <glm/glm.hpp>
+#include <map>
+#include <spdlog/spdlog.h>
+#include <string>
+#include <vector>
+
+#if RIGPDF_HAS_VARFONT
+#include "PdfShape.h"
+#include "varfont_core.h"
+#endif
+
+namespace rigkit {
+namespace pdf {
+namespace {
+
+constexpr double kKappa = 0.5522847498307936;
+
+double unitToPoints(const std::string& unit) {
+	if (unit == "mm") {
+		return 72.0 / 25.4;
+	}
+	if (unit == "in") {
+		return 72.0;
+	}
+	// px and unknown: 1 user unit = 1 pt
+	return 1.0;
+}
+
+struct PageMap {
+	double k = 1.0;
+	double trimLeft = 0.0;
+	double trimBottom = 0.0;
+	double trimW = 0.0;
+	double trimH = 0.0;
+	int originAnchor = 0;
+
+	glm::dvec2 toPdf(glm::dvec2 page) const {
+		const double x = page.x * k;
+		const double y = page.y * k;
+		switch (originAnchor) {
+		case 1: // topRight, y down
+			return {trimLeft + trimW - x, trimBottom + trimH - y};
+		case 2: // bottomLeft, y up
+			return {trimLeft + x, trimBottom + y};
+		case 3: // bottomRight, y up
+			return {trimLeft + trimW - x, trimBottom + y};
+		case 4: // center, y down (same sense as topLeft)
+			return {trimLeft + trimW * 0.5 + x, trimBottom + trimH * 0.5 - y};
+		default: // topLeft, y down
+			return {trimLeft + x, trimBottom + trimH - y};
+		}
+	}
+};
+
+glm::mat4 pageLocalMatrix(MEcs& ecs, entt::entity entity, entt::entity page) {
+	glm::mat4 m(1.0f);
+	auto cur = entity;
+	int guard = 0;
+	while (cur != entt::null && cur != page && guard++ < 64) {
+		if (ecs.hasComponent<ecs::CTransform>(cur)) {
+			m = ecs.getComponent<ecs::CTransform>(cur).localMatrix() * m;
+		}
+		if (!ecs.hasComponent<ecs::CRelationship>(cur)) {
+			break;
+		}
+		cur = ecs.getComponent<ecs::CRelationship>(cur).parent;
+	}
+	return m;
+}
+
+bool onPage(MEcs& ecs, entt::entity entity, entt::entity page) {
+	auto cur = entity;
+	int guard = 0;
+	while (cur != entt::null && guard++ < 64) {
+		if (cur == page) {
+			return true;
+		}
+		if (!ecs.hasComponent<ecs::CRelationship>(cur)) {
+			return false;
+		}
+		cur = ecs.getComponent<ecs::CRelationship>(cur).parent;
+	}
+	return false;
+}
+
+bool hidden(MEcs& ecs, entt::entity entity) {
+	return ecs.hasComponent<ecs::CLayer>(entity) && !ecs.getComponent<ecs::CLayer>(entity).visible;
+}
+
+glm::dvec2 xform(const glm::mat4& m, float x, float y) {
+	const glm::vec4 p = m * glm::vec4(x, y, 0.f, 1.f);
+	return {p.x, p.y};
+}
+
+int pdfCap(ecs::CDrawStyle::StrokeCap cap) {
+	switch (cap) {
+	case ecs::CDrawStyle::StrokeCap::Round:
+		return 1;
+	case ecs::CDrawStyle::StrokeCap::Square:
+		return 2;
+	default:
+		return 0;
+	}
+}
+
+int pdfJoin(ecs::CDrawStyle::StrokeJoin join) {
+	switch (join) {
+	case ecs::CDrawStyle::StrokeJoin::Round:
+		return 1;
+	case ecs::CDrawStyle::StrokeJoin::Bevel:
+		return 2;
+	default:
+		return 0;
+	}
+}
+
+struct ColorSlot {
+	bool on = false;
+	bool spot = false;
+	bool useCmyk = false;
+	bool overprintFill = false;
+	bool overprintStroke = false;
+	std::string ink;
+	float r = 0.f, g = 0.f, b = 0.f;
+	float c = 0.f, m = 0.f, y = 0.f, k = 0.f;
+};
+
+struct ResolvedStyle {
+	ColorSlot fill;
+	ColorSlot stroke;
+	float strokeWidth = 1.f;
+	ecs::CDrawStyle::StrokeCap strokeCap = ecs::CDrawStyle::StrokeCap::Butt;
+	ecs::CDrawStyle::StrokeJoin strokeJoin = ecs::CDrawStyle::StrokeJoin::Miter;
+	std::vector<float> dashPattern;
+	float dashOffset = 0.f;
+};
+
+using SeparationCache = std::map<std::string, ObjectIDType>;
+using OverprintCache = std::map<int, ObjectIDType>;
+
+void fromColor(ColorSlot& slot, const ecs::CColor& color) {
+	slot.on = true;
+	slot.r = color.rgba.r;
+	slot.g = color.rgba.g;
+	slot.b = color.rgba.b;
+	slot.c = color.cmyk.x;
+	slot.m = color.cmyk.y;
+	slot.y = color.cmyk.z;
+	slot.k = color.cmyk.w;
+	slot.useCmyk = (color.cmyk.x + color.cmyk.y + color.cmyk.z + color.cmyk.w) > 0.f;
+	slot.ink = color.ink;
+	slot.spot = !color.ink.empty();
+	slot.overprintFill = color.overprintFill;
+	slot.overprintStroke = color.overprintStroke;
+}
+
+ResolvedStyle resolveStyle(MEcs& ecs, entt::entity entity) {
+	ResolvedStyle out;
+	if (ecs.hasComponent<ecs::CDrawStyle>(entity)) {
+		const auto& s = ecs.getComponent<ecs::CDrawStyle>(entity);
+		out.fill.on = s.hasFill;
+		out.fill.r = s.fillR;
+		out.fill.g = s.fillG;
+		out.fill.b = s.fillB;
+		out.stroke.on = s.hasStroke;
+		out.stroke.r = s.strokeR;
+		out.stroke.g = s.strokeG;
+		out.stroke.b = s.strokeB;
+		out.strokeWidth = s.strokeWidth;
+		out.strokeCap = s.strokeCap;
+		out.strokeJoin = s.strokeJoin;
+		out.dashPattern = s.dashPattern;
+		out.dashOffset = s.dashOffset;
+	}
+	if (ecs.hasComponent<ecs::CPaintFill>(entity)) {
+		const auto paint = ecs.getComponent<ecs::CPaintFill>(entity).paint;
+		if (paint != entt::null && ecs.hasComponent<ecs::CColor>(paint)) {
+			fromColor(out.fill, ecs.getComponent<ecs::CColor>(paint));
+		}
+	}
+	if (ecs.hasComponent<ecs::CPaintStroke>(entity)) {
+		const auto& stroke = ecs.getComponent<ecs::CPaintStroke>(entity);
+		out.strokeWidth = stroke.width;
+		if (stroke.paint != entt::null && ecs.hasComponent<ecs::CColor>(stroke.paint)) {
+			fromColor(out.stroke, ecs.getComponent<ecs::CColor>(stroke.paint));
+		}
+	}
+	return out;
+}
+
+ObjectIDType ensureSeparation(PDFWriter& pdf, const ColorSlot& slot, SeparationCache& cache) {
+	const auto it = cache.find(slot.ink);
+	if (it != cache.end()) {
+		return it->second;
+	}
+	ObjectsContext& oc = pdf.GetObjectsContext();
+	const ObjectIDType id = oc.StartNewIndirectObject();
+	oc.StartArray();
+	oc.WriteName("Separation");
+	oc.WriteName(slot.ink);
+	DictionaryContext* fn = nullptr;
+	if (slot.useCmyk) {
+		oc.WriteName("DeviceCMYK");
+		fn = oc.StartDictionary();
+		fn->WriteKey("FunctionType");
+		fn->WriteIntegerValue(2);
+		fn->WriteKey("Domain");
+		oc.StartArray();
+		oc.WriteDouble(0);
+		oc.WriteDouble(1);
+		oc.EndArray();
+		fn->WriteKey("Range");
+		oc.StartArray();
+		for (int i = 0; i < 4; ++i) {
+			oc.WriteDouble(0);
+			oc.WriteDouble(1);
+		}
+		oc.EndArray();
+		fn->WriteKey("C0");
+		oc.StartArray();
+		oc.WriteDouble(0);
+		oc.WriteDouble(0);
+		oc.WriteDouble(0);
+		oc.WriteDouble(0);
+		oc.EndArray();
+		fn->WriteKey("C1");
+		oc.StartArray();
+		oc.WriteDouble(slot.c);
+		oc.WriteDouble(slot.m);
+		oc.WriteDouble(slot.y);
+		oc.WriteDouble(slot.k);
+		oc.EndArray();
+		fn->WriteKey("N");
+		fn->WriteDoubleValue(1);
+	} else {
+		oc.WriteName("DeviceRGB");
+		fn = oc.StartDictionary();
+		fn->WriteKey("FunctionType");
+		fn->WriteIntegerValue(2);
+		fn->WriteKey("Domain");
+		oc.StartArray();
+		oc.WriteDouble(0);
+		oc.WriteDouble(1);
+		oc.EndArray();
+		fn->WriteKey("Range");
+		oc.StartArray();
+		for (int i = 0; i < 3; ++i) {
+			oc.WriteDouble(0);
+			oc.WriteDouble(1);
+		}
+		oc.EndArray();
+		fn->WriteKey("C0");
+		oc.StartArray();
+		oc.WriteDouble(0);
+		oc.WriteDouble(0);
+		oc.WriteDouble(0);
+		oc.EndArray();
+		fn->WriteKey("C1");
+		oc.StartArray();
+		oc.WriteDouble(slot.r);
+		oc.WriteDouble(slot.g);
+		oc.WriteDouble(slot.b);
+		oc.EndArray();
+		fn->WriteKey("N");
+		fn->WriteDoubleValue(1);
+	}
+	oc.EndDictionary(fn);
+	oc.EndArray(eTokenSeparatorEndLine);
+	oc.EndIndirectObject();
+	cache.emplace(slot.ink, id);
+	return id;
+}
+
+ObjectIDType ensureOverprint(PDFWriter& pdf, bool opFill, bool opStroke, OverprintCache& cache) {
+	const int key = (opFill ? 1 : 0) | (opStroke ? 2 : 0);
+	const auto it = cache.find(key);
+	if (it != cache.end()) {
+		return it->second;
+	}
+	ObjectsContext& oc = pdf.GetObjectsContext();
+	const ObjectIDType id = oc.StartNewIndirectObject();
+	DictionaryContext* dict = oc.StartDictionary();
+	dict->WriteKey("Type");
+	dict->WriteNameValue("ExtGState");
+	dict->WriteKey("op");
+	dict->WriteBooleanValue(opFill);
+	dict->WriteKey("OP");
+	dict->WriteBooleanValue(opStroke);
+	dict->WriteKey("OPM");
+	dict->WriteIntegerValue(1);
+	oc.EndDictionary(dict);
+	oc.EndIndirectObject();
+	cache.emplace(key, id);
+	return id;
+}
+
+void applySlot(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ColorSlot& slot,
+			   bool stroke, SeparationCache& cache) {
+	if (!slot.on) {
+		return;
+	}
+	if (slot.spot) {
+		const ObjectIDType id = ensureSeparation(pdf, slot, cache);
+		const std::string res = page->GetResourcesDictionary().AddColorSpaceMapping(id);
+		double tint = 1.0;
+		if (stroke) {
+			cxt->CS(res);
+			cxt->SCN(&tint, 1);
+		} else {
+			cxt->cs(res);
+			cxt->scn(&tint, 1);
+		}
+		return;
+	}
+	if (slot.useCmyk) {
+		if (stroke) {
+			cxt->K(slot.c, slot.m, slot.y, slot.k);
+		} else {
+			cxt->k(slot.c, slot.m, slot.y, slot.k);
+		}
+		return;
+	}
+	if (stroke) {
+		cxt->RG(slot.r, slot.g, slot.b);
+	} else {
+		cxt->rg(slot.r, slot.g, slot.b);
+	}
+}
+
+void applyStyle(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ResolvedStyle& style,
+				double widthScale, SeparationCache& seps, OverprintCache& overs) {
+	const bool opFill = style.fill.on && style.fill.overprintFill;
+	const bool opStroke = style.stroke.on && style.stroke.overprintStroke;
+	if (opFill || opStroke) {
+		const ObjectIDType id = ensureOverprint(pdf, opFill, opStroke, overs);
+		cxt->gs(page->GetResourcesDictionary().AddExtGStateMapping(id));
+	}
+	applySlot(cxt, page, pdf, style.fill, false, seps);
+	if (style.stroke.on) {
+		applySlot(cxt, page, pdf, style.stroke, true, seps);
+		cxt->w(static_cast<double>(style.strokeWidth) * widthScale);
+		cxt->J(pdfCap(style.strokeCap));
+		cxt->j(pdfJoin(style.strokeJoin));
+		if (!style.dashPattern.empty()) {
+			std::vector<double> dash;
+			dash.reserve(style.dashPattern.size());
+			for (float d : style.dashPattern) {
+				dash.push_back(static_cast<double>(d) * widthScale);
+			}
+			cxt->d(dash.data(), static_cast<int>(dash.size()),
+				   static_cast<double>(style.dashOffset) * widthScale);
+		}
+	}
+}
+
+void paint(PageContentContext* cxt, const ResolvedStyle& style) {
+	if (style.fill.on && style.stroke.on) {
+		cxt->B();
+	} else if (style.fill.on) {
+		cxt->f();
+	} else if (style.stroke.on) {
+		cxt->S();
+	} else {
+		cxt->n();
+	}
+}
+
+double widthScale(const glm::mat4& m, double k) {
+	const float sx = glm::length(glm::vec2(m[0][0], m[0][1]));
+	return k * static_cast<double>(sx > 0.f ? sx : 1.f);
+}
+
+void emitPath(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ecs::CPath& path,
+			  const glm::mat4& m, const PageMap& map, const ResolvedStyle* style,
+			  SeparationCache& seps, OverprintCache& overs) {
+	if (path.empty()) {
+		return;
+	}
+	if (style) {
+		applyStyle(cxt, page, pdf, *style, widthScale(m, map.k), seps, overs);
+	}
+	glm::dvec2 last{0, 0};
+	bool have = false;
+	for (const auto& cmd : path.commands) {
+		using Cmd = ecs::CPath::Cmd;
+		switch (cmd.type) {
+		case Cmd::MoveTo: {
+			const auto p = map.toPdf(xform(m, cmd.p.x, cmd.p.y));
+			cxt->m(p.x, p.y);
+			last = {cmd.p.x, cmd.p.y};
+			have = true;
+			break;
+		}
+		case Cmd::LineTo: {
+			const auto p = map.toPdf(xform(m, cmd.p.x, cmd.p.y));
+			cxt->l(p.x, p.y);
+			last = {cmd.p.x, cmd.p.y};
+			have = true;
+			break;
+		}
+		case Cmd::CubicTo: {
+			const auto c1 = map.toPdf(xform(m, cmd.c1.x, cmd.c1.y));
+			const auto c2 = map.toPdf(xform(m, cmd.c2.x, cmd.c2.y));
+			const auto p = map.toPdf(xform(m, cmd.p.x, cmd.p.y));
+			cxt->c(c1.x, c1.y, c2.x, c2.y, p.x, p.y);
+			last = {cmd.p.x, cmd.p.y};
+			have = true;
+			break;
+		}
+		case Cmd::QuadTo: {
+			if (!have) {
+				break;
+			}
+			const glm::dvec2 p0 = last;
+			const glm::dvec2 c{cmd.c1.x, cmd.c1.y};
+			const glm::dvec2 p{cmd.p.x, cmd.p.y};
+			const glm::dvec2 c1 = p0 + (2.0 / 3.0) * (c - p0);
+			const glm::dvec2 c2 = p + (2.0 / 3.0) * (c - p);
+			const auto pc1 = map.toPdf(xform(m, static_cast<float>(c1.x), static_cast<float>(c1.y)));
+			const auto pc2 = map.toPdf(xform(m, static_cast<float>(c2.x), static_cast<float>(c2.y)));
+			const auto pp = map.toPdf(xform(m, cmd.p.x, cmd.p.y));
+			cxt->c(pc1.x, pc1.y, pc2.x, pc2.y, pp.x, pp.y);
+			last = p;
+			break;
+		}
+		case Cmd::Close:
+			cxt->h();
+			break;
+		}
+	}
+	if (style) {
+		paint(cxt, *style);
+	}
+}
+
+void emitRect(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ecs::CRectangle& r,
+			  const glm::mat4& m, const PageMap& map, const ResolvedStyle& style,
+			  SeparationCache& seps, OverprintCache& overs) {
+	applyStyle(cxt, page, pdf, style, widthScale(m, map.k), seps, overs);
+	const auto a = map.toPdf(xform(m, r.x, r.y));
+	const auto b = map.toPdf(xform(m, r.x + r.width, r.y));
+	const auto c = map.toPdf(xform(m, r.x + r.width, r.y + r.height));
+	const auto d = map.toPdf(xform(m, r.x, r.y + r.height));
+	cxt->m(a.x, a.y);
+	cxt->l(b.x, b.y);
+	cxt->l(c.x, c.y);
+	cxt->l(d.x, d.y);
+	cxt->h();
+	paint(cxt, style);
+}
+
+void emitEllipse(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ecs::CEllipse& e,
+				 const glm::mat4& m, const PageMap& map, const ResolvedStyle& style,
+				 SeparationCache& seps, OverprintCache& overs) {
+	applyStyle(cxt, page, pdf, style, widthScale(m, map.k), seps, overs);
+	const float cx = e.cx;
+	const float cy = e.cy;
+	const float rx = e.rx;
+	const float ry = e.ry;
+	const float ox = static_cast<float>(kKappa) * rx;
+	const float oy = static_cast<float>(kKappa) * ry;
+	const auto p0 = map.toPdf(xform(m, cx + rx, cy));
+	cxt->m(p0.x, p0.y);
+	auto cubic = [&](float x1, float y1, float x2, float y2, float x3, float y3) {
+		const auto c1 = map.toPdf(xform(m, x1, y1));
+		const auto c2 = map.toPdf(xform(m, x2, y2));
+		const auto p = map.toPdf(xform(m, x3, y3));
+		cxt->c(c1.x, c1.y, c2.x, c2.y, p.x, p.y);
+	};
+	cubic(cx + rx, cy + oy, cx + ox, cy + ry, cx, cy + ry);
+	cubic(cx - ox, cy + ry, cx - rx, cy + oy, cx - rx, cy);
+	cubic(cx - rx, cy - oy, cx - ox, cy - ry, cx, cy - ry);
+	cubic(cx + ox, cy - ry, cx + rx, cy - oy, cx + rx, cy);
+	cxt->h();
+	paint(cxt, style);
+}
+
+void emitLine(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ecs::CLine& line,
+			  const glm::mat4& m, const PageMap& map, const ResolvedStyle& style,
+			  SeparationCache& seps, OverprintCache& overs) {
+	ResolvedStyle stroke = style;
+	stroke.fill.on = false;
+	stroke.stroke.on = true;
+	applyStyle(cxt, page, pdf, stroke, widthScale(m, map.k), seps, overs);
+	const auto a = map.toPdf(xform(m, line.x1, line.y1));
+	const auto b = map.toPdf(xform(m, line.x2, line.y2));
+	cxt->m(a.x, a.y);
+	cxt->l(b.x, b.y);
+	cxt->S();
+}
+
+#if RIGPDF_HAS_VARFONT
+struct FaceCache {
+	std::map<std::string, VarFont::Face*> faces;
+	~FaceCache() {
+		for (auto& kv : faces) {
+			VarFont::FreeFace(kv.second);
+		}
+	}
+	VarFont::Face* get(const std::string& path) {
+		auto it = faces.find(path);
+		if (it != faces.end()) {
+			return it->second;
+		}
+		char err[256] = {};
+		VarFont::Face* face = VarFont::LoadFace(path.c_str(), err, (int)sizeof(err));
+		if (!face) {
+			spdlog::warn("[rigPdf] LoadFace failed for '{}': {}", path, err);
+			return nullptr;
+		}
+		spdlog::info("[rigPdf] face '{}' kerning={}", path, VarFont::GetKerningEngineLabel(face));
+		faces[path] = face;
+		return face;
+	}
+};
+
+bool emitTextShaped(PDFWriter& pdf, PageContentContext* cxt, const ecs::CText& text,
+					const std::string& fontPath, const glm::mat4& m, const PageMap& map,
+					FaceCache& faces) {
+	VarFont::Face* face = faces.get(fontPath);
+	if (!face) {
+		return false;
+	}
+	PDFUsedFont* font = pdf.GetFontForFile(fontPath);
+	if (!font) {
+		spdlog::warn("[rigPdf] GetFontForFile failed path='{}'", fontPath);
+		return false;
+	}
+
+	std::vector<VarFont::PlacedGlyph> glyphs;
+	if (!layoutText(face, text, text.fontSize, glyphs)) {
+		return false;
+	}
+
+	const double size = static_cast<double>(text.fontSize) * map.k;
+	cxt->BT();
+	cxt->rg(static_cast<double>(std::clamp(text.rgba.r, 0.f, 1.f)),
+			static_cast<double>(std::clamp(text.rgba.g, 0.f, 1.f)),
+			static_cast<double>(std::clamp(text.rgba.b, 0.f, 1.f)));
+	cxt->Tf(font, size);
+	for (const auto& g : glyphs) {
+		if (g.glyph_index == 0 || g.glyph_index > 0xffffu) {
+			continue;
+		}
+		const auto p = map.toPdf(xform(m, g.x, g.y));
+		cxt->Tm(1.0, 0.0, 0.0, 1.0, p.x, p.y);
+		GlyphUnicodeMappingList run;
+		run.push_back(GlyphUnicodeMapping(static_cast<unsigned short>(g.glyph_index), 0ul));
+		cxt->Tj(run);
+	}
+	cxt->ET();
+	return true;
+}
+#endif
+
+void emitText(PDFWriter& pdf, PageContentContext* cxt, MEcs& ecs, entt::entity entity,
+			  const ecs::CText& text, const glm::mat4& m, const PageMap& map
+#if RIGPDF_HAS_VARFONT
+			  ,
+			  FaceCache& faces
+#endif
+) {
+	(void)entity;
+	if (text.text.empty() || text.font == entt::null ||
+		!ecs.hasComponent<ecs::CAssetRef>(text.font)) {
+		return;
+	}
+	const auto& ref = ecs.getComponent<ecs::CAssetRef>(text.font);
+	if (ref.path.empty()) {
+		return;
+	}
+
+	std::string fontPath = ref.path;
+#if RIGPDF_HAS_VARFONT
+	fontPath = resolveFontPath(ref.path);
+	(void)faces;
+#endif
+	if (fontPath.empty()) {
+		fontPath = ref.path;
+	}
+
+	PDFUsedFont* font = pdf.GetFontForFile(fontPath);
+	if (!font) {
+		spdlog::warn("[rigPdf] font not loaded path='{}'", fontPath);
+		return;
+	}
+	// Page-unit size to PDF points via map.k (same as path geometry).
+	// Prefer WriteText so PDFHummus maps UTF-8 to glyph codes; the shaped
+	// GlyphUnicodeMapping path needs per-glyph unicode PlacedGlyph does not carry.
+	const auto p = map.toPdf(xform(m, 0.f, 0.f));
+	const double size = static_cast<double>(text.fontSize) * map.k;
+	unsigned long rgb = 0;
+	rgb |= static_cast<unsigned long>(std::lround(std::clamp(text.rgba.r, 0.f, 1.f) * 255.f)) << 16;
+	rgb |= static_cast<unsigned long>(std::lround(std::clamp(text.rgba.g, 0.f, 1.f) * 255.f)) << 8;
+	rgb |= static_cast<unsigned long>(std::lround(std::clamp(text.rgba.b, 0.f, 1.f) * 255.f));
+	AbstractContentContext::TextOptions opt(font, size, AbstractContentContext::eRGB, rgb);
+	cxt->WriteText(p.x, p.y, text.text, opt);
+}
+
+void writeInfo(PDFWriter& pdf, MEcs& ecs) {
+	auto view = ecs.view<ecs::CProject>();
+	InfoDictionary& info = pdf.GetDocumentContext().GetTrailerInformation().GetInfo();
+	info.Producer = PDFTextString("rigPdf");
+	info.Creator = PDFTextString("RigKit");
+	for (auto entity : view) {
+		const auto& project = view.get<ecs::CProject>(entity);
+		if (!project.title.empty()) {
+			info.Title = PDFTextString(project.title);
+		}
+		if (!project.author.empty()) {
+			info.Author = PDFTextString(project.author);
+		}
+		const std::string space =
+			project.colorSpace.empty() ? std::string("srgb") : project.colorSpace;
+		info.Keywords = PDFTextString(std::string("colorSpace=") + space);
+		if (project.trapped == "true") {
+			info.Trapped = EInfoTrappedTrue;
+		} else if (project.trapped == "false") {
+			info.Trapped = EInfoTrappedFalse;
+		} else {
+			info.Trapped = EInfoTrappedUnknown;
+		}
+		if (!project.pdfX.empty()) {
+			info.AddAdditionalInfoEntry("GTS_PDFXVersion", PDFTextString(project.pdfX));
+		}
+		break;
+	}
+}
+
+std::string xmlEscape(const std::string& in) {
+	std::string out;
+	out.reserve(in.size());
+	for (char c : in) {
+		switch (c) {
+		case '&':
+			out += "&amp;";
+			break;
+		case '<':
+			out += "&lt;";
+			break;
+		case '>':
+			out += "&gt;";
+			break;
+		case '"':
+			out += "&quot;";
+			break;
+		case '\'':
+			out += "&apos;";
+			break;
+		default:
+			out += c;
+			break;
+		}
+	}
+	return out;
+}
+
+std::string buildXmpPacket(const ecs::CProject& project) {
+	const std::string title = xmlEscape(project.title);
+	const std::string author = xmlEscape(project.author);
+	const std::string created = xmlEscape(project.createdAt);
+	const std::string modified = xmlEscape(project.modifiedAt);
+	const std::string space =
+		xmlEscape(project.colorSpace.empty() ? "srgb" : project.colorSpace);
+	std::string xmp;
+	xmp += "<?xpacket begin=\"\xEF\xBB\xBF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n";
+	xmp += "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n";
+	xmp += "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n";
+	xmp += "<rdf:Description rdf:about=\"\"";
+	xmp += " xmlns:dc=\"http://purl.org/dc/elements/1.1/\"";
+	xmp += " xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"";
+	xmp += " xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"";
+	xmp += " xmlns:pdfxid=\"http://www.npes.org/pdfx/ns/id/\"";
+	xmp += " xmlns:rig=\"https://rig.works/ns/1.0/\">\n";
+	if (!title.empty()) {
+		xmp += "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">";
+		xmp += title;
+		xmp += "</rdf:li></rdf:Alt></dc:title>\n";
+	}
+	if (!author.empty()) {
+		xmp += "<dc:creator><rdf:Seq><rdf:li>";
+		xmp += author;
+		xmp += "</rdf:li></rdf:Seq></dc:creator>\n";
+	}
+	if (!created.empty()) {
+		xmp += "<xmp:CreateDate>";
+		xmp += created;
+		xmp += "</xmp:CreateDate>\n";
+	}
+	if (!modified.empty()) {
+		xmp += "<xmp:ModifyDate>";
+		xmp += modified;
+		xmp += "</xmp:ModifyDate>\n";
+	}
+	xmp += "<pdf:Producer>rigPdf</pdf:Producer>\n";
+	xmp += "<pdf:Creator>RigKit</pdf:Creator>\n";
+	xmp += "<rig:colorSpace>";
+	xmp += space;
+	xmp += "</rig:colorSpace>\n";
+	if (!project.pdfX.empty()) {
+		xmp += "<pdfxid:GTS_PDFXVersion>";
+		xmp += xmlEscape(project.pdfX);
+		xmp += "</pdfxid:GTS_PDFXVersion>\n";
+	}
+	xmp += "</rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n";
+	xmp += "<?xpacket end=\"w\"?>\n";
+	return xmp;
+}
+
+ObjectIDType writeMetadataStream(PDFWriter& pdf, const std::string& xmp) {
+	ObjectsContext& oc = pdf.GetObjectsContext();
+	const ObjectIDType id = oc.StartNewIndirectObject();
+	DictionaryContext* dict = oc.StartDictionary();
+	dict->WriteKey("Type");
+	dict->WriteNameValue("Metadata");
+	dict->WriteKey("Subtype");
+	dict->WriteNameValue("XML");
+	PDFStream* stream = oc.StartUnfilteredPDFStream(dict);
+	IByteWriter* writer = stream->GetWriteStream();
+	writer->Write(reinterpret_cast<const IOBasicTypes::Byte*>(xmp.data()),
+				  static_cast<IOBasicTypes::LongBufferSizeType>(xmp.size()));
+	oc.EndPDFStream(stream);
+	oc.EndIndirectObject();
+	return id;
+}
+
+class CatalogExtender : public DocumentContextExtenderAdapter {
+  public:
+	ObjectIDType metaId = 0;
+	ObjectIDType outputIntentId = 0;
+
+	PDFHummus::EStatusCode OnCatalogWrite(CatalogInformation*, DictionaryContext* catalog,
+										  ObjectsContext* oc,
+										  PDFHummus::DocumentContext*) override {
+		if (metaId != 0) {
+			catalog->WriteKey("Metadata");
+			catalog->WriteNewObjectReferenceValue(metaId);
+		}
+		if (outputIntentId != 0) {
+			catalog->WriteKey("OutputIntents");
+			oc->StartArray();
+			oc->WriteNewIndirectObjectReference(outputIntentId);
+			oc->EndArray(eTokenSeparatorEndLine);
+		}
+		return PDFHummus::eSuccess;
+	}
+};
+
+ObjectIDType writeIccProfile(PDFWriter& pdf, const std::string& path) {
+	std::ifstream in(path, std::ios::binary);
+	if (!in) {
+		spdlog::warn("[rigPdf] outputProfile not readable path='{}'", path);
+		return 0;
+	}
+	std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	if (bytes.empty()) {
+		spdlog::warn("[rigPdf] outputProfile empty path='{}'", path);
+		return 0;
+	}
+	ObjectsContext& oc = pdf.GetObjectsContext();
+	const ObjectIDType id = oc.StartNewIndirectObject();
+	DictionaryContext* dict = oc.StartDictionary();
+	dict->WriteKey("N");
+	dict->WriteIntegerValue(3);
+	PDFStream* stream = oc.StartPDFStream(dict);
+	stream->GetWriteStream()->Write(
+		reinterpret_cast<const IOBasicTypes::Byte*>(bytes.data()),
+		static_cast<IOBasicTypes::LongBufferSizeType>(bytes.size()));
+	oc.EndPDFStream(stream);
+	oc.EndIndirectObject();
+	return id;
+}
+
+ObjectIDType writeOutputIntent(PDFWriter& pdf, const ecs::CProject& project) {
+	if (project.pdfX.empty()) {
+		return 0;
+	}
+	ObjectIDType profileId = 0;
+	if (!project.outputProfile.empty()) {
+		profileId = writeIccProfile(pdf, project.outputProfile);
+	} else {
+		spdlog::warn("[rigPdf] pdfX set without outputProfile - OutputIntent has no "
+					 "DestOutputProfile (not a full PDF/X-1a package)");
+	}
+	const std::string condition =
+		project.outputCondition.empty() ? std::string("Custom") : project.outputCondition;
+	const std::string registry = project.outputRegistry.empty() ? std::string("http://www.color.org")
+																: project.outputRegistry;
+	ObjectsContext& oc = pdf.GetObjectsContext();
+	const ObjectIDType id = oc.StartNewIndirectObject();
+	DictionaryContext* dict = oc.StartDictionary();
+	dict->WriteKey("Type");
+	dict->WriteNameValue("OutputIntent");
+	dict->WriteKey("S");
+	dict->WriteNameValue("GTS_PDFX");
+	dict->WriteKey("OutputConditionIdentifier");
+	dict->WriteLiteralStringValue(condition);
+	dict->WriteKey("Info");
+	dict->WriteLiteralStringValue(condition);
+	dict->WriteKey("RegistryName");
+	dict->WriteLiteralStringValue(registry);
+	if (profileId != 0) {
+		dict->WriteKey("DestOutputProfile");
+		dict->WriteNewObjectReferenceValue(profileId);
+	}
+	oc.EndDictionary(dict);
+	oc.EndIndirectObject();
+	return id;
+}
+
+void attachCatalogExtras(PDFWriter& pdf, MEcs& ecs, CatalogExtender& extender) {
+	ecs::CProject project;
+	bool have = false;
+	for (auto entity : ecs.view<ecs::CProject>()) {
+		project = ecs.getComponent<ecs::CProject>(entity);
+		have = true;
+		break;
+	}
+	if (!have) {
+		return;
+	}
+	extender.metaId = writeMetadataStream(pdf, buildXmpPacket(project));
+	extender.outputIntentId = writeOutputIntent(pdf, project);
+	pdf.GetDocumentContext().AddDocumentContextExtender(&extender);
+}
+
+PageMap makeMap(const ecs::CPage& page) {
+	std::string unit = page.unit;
+	PageMap map;
+	map.k = unitToPoints(unit);
+	map.originAnchor = page.originAnchor;
+	const double bleedL = static_cast<double>(page.bleedLeft) * map.k;
+	const double bleedR = static_cast<double>(page.bleedRight) * map.k;
+	const double bleedB = static_cast<double>(page.bleedBottom) * map.k;
+	const double bleedT = static_cast<double>(page.bleedTop) * map.k;
+	const double slugL = static_cast<double>(page.slugLeft) * map.k;
+	const double slugB = static_cast<double>(page.slugBottom) * map.k;
+	map.trimW = static_cast<double>(page.width) * map.k;
+	map.trimH = static_cast<double>(page.height) * map.k;
+	map.trimLeft = slugL + bleedL;
+	map.trimBottom = slugB + bleedB;
+	(void)bleedR;
+	(void)bleedT;
+	return map;
+}
+
+void setBoxes(PDFPage* pdfPage, const ecs::CPage& page, const PageMap& map) {
+	const double bleedL = static_cast<double>(page.bleedLeft) * map.k;
+	const double bleedR = static_cast<double>(page.bleedRight) * map.k;
+	const double bleedB = static_cast<double>(page.bleedBottom) * map.k;
+	const double bleedT = static_cast<double>(page.bleedTop) * map.k;
+	const double slugL = static_cast<double>(page.slugLeft) * map.k;
+	const double slugR = static_cast<double>(page.slugRight) * map.k;
+	const double slugB = static_cast<double>(page.slugBottom) * map.k;
+	const double slugT = static_cast<double>(page.slugTop) * map.k;
+	const double mediaW = slugL + bleedL + map.trimW + bleedR + slugR;
+	const double mediaH = slugB + bleedB + map.trimH + bleedT + slugT;
+	pdfPage->SetMediaBox(PDFRectangle(0, 0, mediaW, mediaH));
+	pdfPage->SetBleedBox(PDFRectangle(slugL, slugB, slugL + bleedL + map.trimW + bleedR,
+									  slugB + bleedB + map.trimH + bleedT));
+	pdfPage->SetTrimBox(PDFRectangle(map.trimLeft, map.trimBottom, map.trimLeft + map.trimW,
+									 map.trimBottom + map.trimH));
+}
+
+} // namespace
+
+bool writeFile(MEcs& ecs, const std::string& path) {
+	if (path.empty()) {
+		spdlog::error("[rigPdf] empty path");
+		return false;
+	}
+
+	std::vector<entt::entity> pages;
+	{
+		auto view = ecs.view<ecs::CPage>();
+		for (auto entity : view) {
+			if (ecs.getComponent<ecs::CPage>(entity).index < 0) {
+				continue; // master sheets (A-Left / A-Right)
+			}
+			pages.push_back(entity);
+		}
+	}
+	if (pages.empty()) {
+		spdlog::error("[rigPdf] no CPage");
+		return false;
+	}
+	std::sort(pages.begin(), pages.end(), [&](entt::entity a, entt::entity b) {
+		return ecs.getComponent<ecs::CPage>(a).index < ecs.getComponent<ecs::CPage>(b).index;
+	});
+
+	std::error_code ec;
+	const auto parent = std::filesystem::path(path).parent_path();
+	if (!parent.empty()) {
+		std::filesystem::create_directories(parent, ec);
+	}
+
+	PDFWriter pdfWriter;
+	if (pdfWriter.StartPDF(path, ePDFVersion14) != PDFHummus::eSuccess) {
+		spdlog::error("[rigPdf] StartPDF failed path='{}'", path);
+		return false;
+	}
+	writeInfo(pdfWriter, ecs);
+	CatalogExtender catalogExtender;
+	attachCatalogExtras(pdfWriter, ecs, catalogExtender);
+	SeparationCache separations;
+	OverprintCache overprints;
+#if RIGPDF_HAS_VARFONT
+	FaceCache faces;
+#endif
+
+	const auto all = ecs.getAllEntities();
+	for (auto pageEntity : pages) {
+		const auto& page = ecs.getComponent<ecs::CPage>(pageEntity);
+		std::string unit = page.unit;
+		if (unit.empty()) {
+			auto projects = ecs.view<ecs::CProject>();
+			for (auto p : projects) {
+				unit = projects.get<ecs::CProject>(p).defaultUnit;
+				break;
+			}
+		}
+		ecs::CPage pageCopy = page;
+		pageCopy.unit = unit;
+		const PageMap map = makeMap(pageCopy);
+
+		auto* pdfPage = new PDFPage();
+		setBoxes(pdfPage, pageCopy, map);
+		PageContentContext* cxt = pdfWriter.StartPageContentContext(pdfPage);
+		if (!cxt) {
+			spdlog::error("[rigPdf] StartPageContentContext failed");
+			delete pdfPage;
+			pdfWriter.EndPDF();
+			return false;
+		}
+
+		// Paper / paths under text - page plates must not cover runs.
+		auto emitEntity = [&](entt::entity entity, bool texts) {
+			if (entity == pageEntity || hidden(ecs, entity) || !onPage(ecs, entity, pageEntity)) {
+				return;
+			}
+			const bool isText = ecs.hasComponent<ecs::CText>(entity);
+			if (texts != isText) {
+				return;
+			}
+			const glm::mat4 m = pageLocalMatrix(ecs, entity, pageEntity);
+			const ResolvedStyle style = resolveStyle(ecs, entity);
+			const bool hasPaint = style.fill.on || style.stroke.on;
+
+			if (ecs.hasComponent<ecs::CPath>(entity) && hasPaint) {
+				emitPath(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CPath>(entity), m, map,
+						 &style, separations, overprints);
+			}
+			if (ecs.hasComponent<ecs::CRectangle>(entity) && hasPaint) {
+				emitRect(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CRectangle>(entity), m, map,
+						 style, separations, overprints);
+			}
+			if (ecs.hasComponent<ecs::CEllipse>(entity) && hasPaint) {
+				emitEllipse(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CEllipse>(entity), m, map,
+							style, separations, overprints);
+			}
+			if (ecs.hasComponent<ecs::CLine>(entity) && hasPaint) {
+				emitLine(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CLine>(entity), m, map,
+						 style, separations, overprints);
+			}
+			if (isText) {
+				emitText(pdfWriter, cxt, ecs, entity, ecs.getComponent<ecs::CText>(entity), m, map
+#if RIGPDF_HAS_VARFONT
+						 ,
+						 faces
+#endif
+				);
+			}
+		};
+		for (auto entity : all) {
+			emitEntity(entity, false);
+		}
+		for (auto entity : all) {
+			emitEntity(entity, true);
+		}
+
+		if (pdfWriter.EndPageContentContext(cxt) != PDFHummus::eSuccess) {
+			spdlog::error("[rigPdf] EndPageContentContext failed");
+			pdfWriter.EndPDF();
+			return false;
+		}
+		if (pdfWriter.WritePageAndRelease(pdfPage) != PDFHummus::eSuccess) {
+			spdlog::error("[rigPdf] WritePageAndRelease failed");
+			pdfWriter.EndPDF();
+			return false;
+		}
+	}
+
+	if (pdfWriter.EndPDF() != PDFHummus::eSuccess) {
+		spdlog::error("[rigPdf] EndPDF failed path='{}'", path);
+		return false;
+	}
+	spdlog::info("[rigPdf] wrote {} ({} page{})", path, pages.size(), pages.size() == 1 ? "" : "s");
+	return true;
+}
+
+} // namespace pdf
+} // namespace rigkit

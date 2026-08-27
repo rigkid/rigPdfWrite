@@ -1,0 +1,104 @@
+file(READ "${CMAKE_CURRENT_LIST_DIR}/pack.json" PACK_JSON)
+string(JSON PACK_NAME GET "${PACK_JSON}" name)
+
+include(FetchContent)
+
+# Print export does not need PDF 2.0 encryption; skip OpenSSL on Pi/desktop.
+set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+set(PDFHUMMUS_NO_OPENSSL TRUE CACHE BOOL "rigPdf: no OpenSSL" FORCE)
+
+FetchContent_Declare(
+	PDFHummus
+	GIT_REPOSITORY https://github.com/galkahana/PDF-Writer.git
+	GIT_TAG v4.9.0
+	GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(PDFHummus)
+
+if(NOT TARGET rigComponent)
+	if(DEFINED RIGKIT_ROOT AND NOT RIGKIT_ROOT STREQUAL "")
+		set(_dep "${RIGKIT_ROOT}/packs/rigComponent")
+	else()
+		set(_dep "${CMAKE_SOURCE_DIR}/packs/rigComponent")
+	endif()
+	if(EXISTS "${_dep}/CMakeLists.txt")
+		add_subdirectory("${_dep}" "${CMAKE_BINARY_DIR}/packs/rigComponent")
+	endif()
+endif()
+
+if(NOT TARGET rigProject)
+	if(DEFINED RIGKIT_ROOT AND NOT RIGKIT_ROOT STREQUAL "")
+		set(_dep "${RIGKIT_ROOT}/packs/rigProject")
+	else()
+		set(_dep "${CMAKE_SOURCE_DIR}/packs/rigProject")
+	endif()
+	if(EXISTS "${_dep}/CMakeLists.txt")
+		add_subdirectory("${_dep}" "${CMAKE_BINARY_DIR}/packs/rigProject")
+	endif()
+endif()
+
+if(NOT TARGET rigColorspace)
+	if(DEFINED RIGKIT_ROOT AND NOT RIGKIT_ROOT STREQUAL "")
+		set(_dep "${RIGKIT_ROOT}/packs/rigColorspace")
+	else()
+		set(_dep "${CMAKE_SOURCE_DIR}/packs/rigColorspace")
+	endif()
+	if(EXISTS "${_dep}/CMakeLists.txt")
+		add_subdirectory("${_dep}" "${CMAKE_BINARY_DIR}/packs/rigColorspace")
+	endif()
+endif()
+
+include("${RIGKIT_ROOT}/cmake/ImVarFontCore.cmake")
+set(RIGPDF_HAS_VARFONT FALSE)
+if(TARGET imvarfont_core)
+	set(RIGPDF_HAS_VARFONT TRUE)
+else()
+	message(STATUS "rigPdf: imvarfont_core unavailable - CText falls back to WriteText")
+endif()
+
+set(_rigPdf_sources
+	src/rigPdf.cpp
+	src/rigPdf.h
+	src/PdfEmit.cpp
+	src/PdfEmit.h
+)
+if(RIGPDF_HAS_VARFONT)
+	list(APPEND _rigPdf_sources
+		src/PdfShape.cpp
+		src/PdfShape.h
+	)
+endif()
+
+add_library(${PACK_NAME} STATIC ${_rigPdf_sources})
+target_link_libraries(${PACK_NAME} PUBLIC rigkit)
+if(TARGET rigComponent)
+	target_link_libraries(${PACK_NAME} PUBLIC rigComponent)
+endif()
+if(TARGET rigProject)
+	target_link_libraries(${PACK_NAME} PUBLIC rigProject)
+endif()
+if(TARGET rigColorspace)
+	target_link_libraries(${PACK_NAME} PUBLIC rigColorspace)
+endif()
+if(TARGET PDFHummus::PDFWriter)
+	target_link_libraries(${PACK_NAME} PRIVATE PDFHummus::PDFWriter)
+elseif(TARGET PDFWriter)
+	target_link_libraries(${PACK_NAME} PRIVATE PDFWriter)
+else()
+	message(FATAL_ERROR "rigPdf: PDF-Writer target not found after FetchContent")
+endif()
+target_include_directories(${PACK_NAME} PUBLIC
+	$<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/src>
+)
+
+if(RIGPDF_HAS_VARFONT)
+	set(_rigComponent_src "${CMAKE_CURRENT_LIST_DIR}/../rigComponent/src")
+	if(EXISTS "${_rigComponent_src}/CText.h")
+		target_include_directories(${PACK_NAME} PRIVATE "${_rigComponent_src}")
+	endif()
+	target_link_libraries(${PACK_NAME} PRIVATE imvarfont_core)
+	target_compile_definitions(${PACK_NAME} PRIVATE RIGPDF_HAS_VARFONT=1)
+	message(STATUS "rigPdf: shaped CText via imvarfont_core")
+endif()
+
+message(STATUS "Configured pack: ${PACK_NAME} (PDF emit via PDF-Writer)")

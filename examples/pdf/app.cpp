@@ -1,0 +1,159 @@
+#include "app.h"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <GLFW/glfw3.h>
+#include <iostream>
+#include <iterator>
+#include <memory>
+#include <spdlog/spdlog.h>
+#include <string>
+
+PdfApp::PdfApp() {
+	window().width = 420;
+	window().height = 600;
+	window().title = "rigPdf - pdf";
+	settings().appName = "pdf";
+}
+
+void PdfApp::parseCommandLineArgs(const rigkit::CommandLineArgs& args) {
+	rigkit::IApp::parseCommandLineArgs(args);
+	if (args.hasFlag("smoke-pdf")) {
+		m_smoke = true;
+	}
+	if (args.hasFlag("help") || args.hasFlag("h")) {
+		std::cout << "pdf - rigPdf example (A4 page emit)\n\n"
+				  << "  --smoke-pdf    Write a PDF next to the exe and exit\n"
+				  << "  --help\n";
+		std::exit(0);
+	}
+}
+
+void PdfApp::setup() {
+	spdlog::info("pdf - A4 emit");
+	m_engine->setClearColor(0.18f, 0.18f, 0.2f, 1.f);
+
+	auto* packs = m_engine->getPackManager();
+	if (!packs) {
+		return;
+	}
+	packs->registerPack<rigkit::rigComponent>();
+	packs->registerPack<rigkit::rigSystems>();
+	packs->registerPack<rigkit::rigProject>();
+	packs->registerPack<rigkit::rigColorspace>();
+	auto pdfPack = std::make_shared<rigkit::rigPdf>();
+	packs->registerPack(pdfPack);
+	packs->initAll();
+	packs->setupAll();
+
+	auto* ecs = m_engine->getECSManager();
+	if (!ecs) {
+		return;
+	}
+
+	auto project = ecs->createEntity("project");
+	rigkit::ecs::CProject meta;
+	meta.title = "rigPdf example";
+	meta.author = "RigKit";
+	meta.defaultUnit = "mm";
+	meta.colorSpace = "srgb";
+	meta.pdfX = "PDF/X-4";
+	meta.outputCondition = "FOGRA39";
+	meta.trapped = "false";
+	ecs->addComponent<rigkit::ecs::CProject>(project, meta);
+
+	auto page = ecs->createEntity("page");
+	rigkit::ecs::CPage sheet;
+	sheet.name = "Cover";
+	sheet.unit = "mm";
+	sheet.width = 210.f;
+	sheet.height = 297.f;
+	sheet.bleedTop = 3.f;
+	sheet.bleedRight = 3.f;
+	sheet.bleedBottom = 3.f;
+	sheet.bleedLeft = 3.f;
+	ecs->addComponent<rigkit::ecs::CPage>(page, sheet);
+
+	auto paper = rig::makeRect(*ecs, 0.f, 0.f, 210.f, 297.f, rig::fill(0.96f, 0.95f, 0.92f),
+							   "paper");
+	rig::parentTo(*ecs, paper, page);
+
+	auto coverInk = ecs->createEntity("coverInk");
+	rigkit::ecs::CColor spot;
+	spot.rgba = {0.84f, 0.29f, 0.20f, 1.f};
+	spot.ink = "Cover Red";
+	spot.overprintFill = true;
+	ecs->addComponent<rigkit::ecs::CColor>(coverInk, spot);
+
+	auto bar = rig::makeRect(*ecs, 15.f, 20.f, 180.f, 36.f, rig::fill(0.84f, 0.29f, 0.20f), "bar");
+	rig::parentTo(*ecs, bar, page);
+	ecs->addComponent<rigkit::ecs::CPaintFill>(bar, rigkit::ecs::CPaintFill{coverInk});
+
+	auto mark = ecs->createEntity("tick");
+	rigkit::ecs::CPath path;
+	path.commands.push_back({rigkit::ecs::CPath::Cmd::MoveTo, {10.f, 10.f}, {}, {}});
+	path.commands.push_back({rigkit::ecs::CPath::Cmd::LineTo, {20.f, 10.f}, {}, {}});
+	path.commands.push_back({rigkit::ecs::CPath::Cmd::MoveTo, {10.f, 10.f}, {}, {}});
+	path.commands.push_back({rigkit::ecs::CPath::Cmd::LineTo, {10.f, 20.f}, {}, {}});
+	ecs->addComponent<rigkit::ecs::CPath>(mark, path);
+	ecs->addComponent<rigkit::ecs::CDrawStyle>(mark, rig::stroke(0.1f, 0.1f, 0.1f, 1.f, 0.35f));
+	rig::parentTo(*ecs, mark, page);
+
+	auto fontEnt = ecs->createEntity("font");
+	rigkit::ecs::CAssetRef fontRef;
+	fontRef.kind = rigkit::ecs::CAssetRef::Kind::Font;
+	fontRef.path = "RobotoFlex.ttf";
+	ecs->addComponent<rigkit::ecs::CAssetRef>(fontEnt, fontRef);
+
+	auto title = ecs->createEntity("title");
+	rigkit::ecs::CText run;
+	run.text = "Office: flyer";
+	run.font = fontEnt;
+	run.fontSize = 14.f;
+	run.rgba = {0.12f, 0.12f, 0.14f, 1.f};
+	run.features = "liga";
+	run.useKerning = true;
+	ecs->addComponent<rigkit::ecs::CText>(title, run);
+	rigkit::ecs::CTransform titleXf;
+	titleXf.position = {20.f, 70.f, 0.f};
+	ecs->addComponent<rigkit::ecs::CTransform>(title, titleXf);
+	rig::parentTo(*ecs, title, page);
+
+	namespace fs = std::filesystem;
+	const fs::path out = fs::path(AppPaths::getDataDir()) / "export" / "page.pdf";
+	const bool ok = pdfPack->writeFile(out.string());
+	if (!ok) {
+		spdlog::error("pdf: emit failed");
+		if (m_smoke) {
+			std::exit(1);
+		}
+		return;
+	}
+	spdlog::info("pdf wrote {}", out.string());
+	if (m_smoke) {
+		std::error_code ec;
+		const auto sz = fs::file_size(out, ec);
+		if (ec || sz < 64) {
+			spdlog::error("pdf --smoke-pdf: file missing or tiny");
+			std::exit(1);
+		}
+		{
+			std::ifstream in(out, std::ios::binary);
+			std::string bytes((std::istreambuf_iterator<char>(in)),
+							  std::istreambuf_iterator<char>());
+			if (bytes.find("%PDF") == std::string::npos) {
+				spdlog::error("pdf --smoke-pdf: missing %PDF header");
+				std::exit(1);
+			}
+			// Shaped path emits Tf + Tj glyph runs; WriteText fallback also embeds fonts.
+			if (bytes.find("/Font") == std::string::npos && bytes.find("/Type0") == std::string::npos) {
+				spdlog::error("pdf --smoke-pdf: no font dictionary (text emit failed)");
+				std::exit(1);
+			}
+		}
+		if (auto* win = m_engine->getWindow()) {
+			glfwSetWindowShouldClose(win, GLFW_TRUE);
+		}
+	}
+}
