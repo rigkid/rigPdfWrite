@@ -587,6 +587,79 @@ bool emitTextShaped(PDFWriter& pdf, PageContentContext* cxt, const ecs::CText& t
 }
 #endif
 
+std::string resolveImagePath(MEcs& ecs, const std::string& path) {
+	if (path.empty()) {
+		return {};
+	}
+	namespace fs = std::filesystem;
+	std::error_code ec;
+	const fs::path p(path);
+	if (p.is_absolute() && fs::exists(p, ec)) {
+		return p.string();
+	}
+	if (fs::exists(p, ec)) {
+		return fs::absolute(p).string();
+	}
+	for (auto entity : ecs.view<ecs::CProject>()) {
+		const auto& project = ecs.getComponent<ecs::CProject>(entity);
+		if (project.path.empty()) {
+			continue;
+		}
+		const fs::path rel = fs::path(project.path).parent_path() / path;
+		if (fs::exists(rel, ec)) {
+			return rel.string();
+		}
+	}
+	return path;
+}
+
+bool isImageFrame(MEcs& ecs, entt::entity entity) {
+	if (!ecs.hasComponent<ecs::CAssetRef>(entity) || !ecs.hasComponent<ecs::CRectangle>(entity)) {
+		return false;
+	}
+	const auto& ref = ecs.getComponent<ecs::CAssetRef>(entity);
+	return ref.kind == ecs::CAssetRef::Kind::Image && !ref.path.empty();
+}
+
+void emitImage(PageContentContext* cxt, PDFWriter& pdf, MEcs& ecs, entt::entity entity,
+			   const glm::mat4& m, const PageMap& map) {
+	const auto& ref = ecs.getComponent<ecs::CAssetRef>(entity);
+	const auto& rect = ecs.getComponent<ecs::CRectangle>(entity);
+	if (rect.width <= 0.f || rect.height <= 0.f) {
+		return;
+	}
+	const std::string path = resolveImagePath(ecs, ref.path);
+	std::error_code ec;
+	if (path.empty() || !std::filesystem::exists(path, ec)) {
+		spdlog::warn("[rigPdf] image missing path='{}'", ref.path);
+		return;
+	}
+	const auto dims = pdf.GetImageDimensions(path);
+	if (dims.first <= 0.0 || dims.second <= 0.0) {
+		spdlog::warn("[rigPdf] image dimensions unknown path='{}'", path);
+		return;
+	}
+	// Local rectangle + page transform (matches Relayout reader and Handle2D).
+	const auto bl = map.toPdf(xform(m, rect.x, rect.y + rect.height));
+	const auto br = map.toPdf(xform(m, rect.x + rect.width, rect.y + rect.height));
+	const auto tl = map.toPdf(xform(m, rect.x, rect.y));
+	const double destW = std::hypot(br.x - bl.x, br.y - bl.y);
+	const double destH = std::hypot(tl.x - bl.x, tl.y - bl.y);
+	if (!(destW > 0.01 && destH > 0.01)) {
+		return;
+	}
+	pdf.PausePageContentContext(cxt);
+	AbstractContentContext::ImageOptions opt;
+	opt.transformationMethod = AbstractContentContext::eFit;
+	opt.boundingBoxWidth = destW;
+	opt.boundingBoxHeight = destH;
+	opt.fitProportional = false;
+	opt.fitPolicy = AbstractContentContext::eAlways;
+	if (cxt->DrawImage(bl.x, bl.y, path, opt) != PDFHummus::eSuccess) {
+		spdlog::warn("[rigPdf] DrawImage failed path='{}'", path);
+	}
+}
+
 void emitText(PDFWriter& pdf, PageContentContext* cxt, MEcs& ecs, entt::entity entity,
 			  const ecs::CText& text, const glm::mat4& m, const PageMap& map
 #if RIGPDF_HAS_VARFONT
@@ -995,6 +1068,9 @@ bool writeFile(MEcs& ecs, const std::string& path) {
 			if (ecs.hasComponent<ecs::CLine>(entity) && hasPaint) {
 				emitLine(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CLine>(entity), m, map,
 						 style, separations, overprints);
+			}
+			if (!texts && isImageFrame(ecs, entity)) {
+				emitImage(cxt, pdfWriter, ecs, entity, m, map);
 			}
 			if (isText) {
 				emitText(pdfWriter, cxt, ecs, entity, ecs.getComponent<ecs::CText>(entity), m, map

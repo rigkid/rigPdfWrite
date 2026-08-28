@@ -5,6 +5,7 @@ PDF emit from existing page / path / text POD. Vendors [PDF-Writer](https://gith
 Walks `CPage` (trim, bleed, slug, unit, origin), content parented via `CRelationship`, and writes:
 
 - `CPath`, `CRectangle`, `CEllipse`, `CLine` with `CDrawStyle` / Separation / overprint
+- `CAssetRef` (Kind::Image) + `CRectangle` as a placed JPEG / PNG / TIFF
 - `CText` shaped via ImVarFont `varfont_core` + FreeType (optional system HarfBuzz for GPOS / `features`), then embedded TTF/OTF through Hummus - no OpenGL / no `rigVarFont` pack dep
 - Info / XMP / PDF/X OutputIntents from `CProject`
 
