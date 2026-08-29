@@ -2,6 +2,7 @@
 
 #include <string>
 
+#include "PdfEmit.h"
 #include "core/pack/IPack.h"
 
 namespace rigkit {
@@ -29,7 +30,7 @@ class rigPdf : public IPack {
 	 * @brief Write the current ECS document to @p path.
 	 * @return false when the engine/ECS is missing or emit fails.
 	 */
-	bool writeFile(const std::string& path);
+	bool writeFile(const std::string& path, const pdf::PdfExportOptions& opts = {});
 };
 
 } // namespace rigkit

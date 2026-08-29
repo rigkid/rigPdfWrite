@@ -15,6 +15,27 @@ class MEcs;
 namespace pdf {
 
 /**
+ * @brief Print / PDF/X options for one export.
+ * @details Empty `pdfX` leaves the project envelope unchanged. Spreads pair
+ * verso|recto after a lone first recto (InDesign-style). Marks live in slug;
+ * slug is expanded when marks are on and the page has no room.
+ */
+struct PdfExportOptions {
+	bool spreads = false;
+	bool cropMarks = false;
+	bool bleedMarks = false;
+	bool registrationMarks = false;
+	bool colorBars = false;
+	bool pageInfo = true;
+	float markOffsetPt = 6.f;
+	float markLengthPt = 18.f;
+	std::string pdfX;
+	std::string outputCondition;
+	std::string outputProfile;
+	std::string markFontPath;
+};
+
+/**
  * @brief Emit a PDF from page / path / text POD already on @p ecs.
  * @details One file, pages sorted by `CPage::index`. Content is parented to a
  * page via `CRelationship`. Coordinates use the page `unit` and `originAnchor`.
@@ -22,7 +43,7 @@ namespace pdf {
  * frame (JPEG / PNG / TIFF via PDF-Writer).
  * @return false on empty path, missing pages, or writer failure.
  */
-bool writeFile(MEcs& ecs, const std::string& path);
+bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts = {});
 
 } // namespace pdf
 } // namespace rigkit

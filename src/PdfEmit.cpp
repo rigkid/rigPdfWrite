@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <glm/glm.hpp>
@@ -853,7 +854,20 @@ class CatalogExtender : public DocumentContextExtenderAdapter {
 	}
 };
 
-ObjectIDType writeIccProfile(PDFWriter& pdf, const std::string& path) {
+int iccChannelsFor(const ecs::CProject& project) {
+	const std::string x = project.pdfX;
+	const std::string c = project.outputCondition;
+	if (x.find("X-1a") != std::string::npos || x.find("X-3") != std::string::npos) {
+		return 4;
+	}
+	if (c.find("FOGRA") != std::string::npos || c.find("GRACoL") != std::string::npos ||
+		c.find("SWOP") != std::string::npos || c.find("Japan") != std::string::npos) {
+		return 4;
+	}
+	return 3;
+}
+
+ObjectIDType writeIccProfile(PDFWriter& pdf, const std::string& path, int channels = 3) {
 	std::ifstream in(path, std::ios::binary);
 	if (!in) {
 		spdlog::warn("[rigPdf] outputProfile not readable path='{}'", path);
@@ -868,7 +882,7 @@ ObjectIDType writeIccProfile(PDFWriter& pdf, const std::string& path) {
 	const ObjectIDType id = oc.StartNewIndirectObject();
 	DictionaryContext* dict = oc.StartDictionary();
 	dict->WriteKey("N");
-	dict->WriteIntegerValue(3);
+	dict->WriteIntegerValue(channels < 4 ? 3 : 4);
 	PDFStream* stream = oc.StartPDFStream(dict);
 	stream->GetWriteStream()->Write(
 		reinterpret_cast<const IOBasicTypes::Byte*>(bytes.data()),
@@ -884,7 +898,7 @@ ObjectIDType writeOutputIntent(PDFWriter& pdf, const ecs::CProject& project) {
 	}
 	ObjectIDType profileId = 0;
 	if (!project.outputProfile.empty()) {
-		profileId = writeIccProfile(pdf, project.outputProfile);
+		profileId = writeIccProfile(pdf, project.outputProfile, iccChannelsFor(project));
 	} else {
 		spdlog::warn("[rigPdf] pdfX set without outputProfile - OutputIntent has no "
 					 "DestOutputProfile (not a full PDF/X-1a package)");
@@ -969,9 +983,171 @@ void setBoxes(PDFPage* pdfPage, const ecs::CPage& page, const PageMap& map) {
 									 map.trimBottom + map.trimH));
 }
 
+void applyExportToProject(MEcs& ecs, const PdfExportOptions& opts) {
+	if (opts.pdfX.empty() && opts.outputCondition.empty() && opts.outputProfile.empty()) {
+		return;
+	}
+	for (auto e : ecs.view<ecs::CProject>()) {
+		auto& p = ecs.getComponent<ecs::CProject>(e);
+		if (!opts.pdfX.empty()) {
+			p.pdfX = opts.pdfX;
+		}
+		if (!opts.outputCondition.empty()) {
+			p.outputCondition = opts.outputCondition;
+		}
+		if (!opts.outputProfile.empty()) {
+			p.outputProfile = opts.outputProfile;
+		}
+		break;
+	}
+}
+
+bool wantsMarks(const PdfExportOptions& opts) {
+	return opts.cropMarks || opts.bleedMarks || opts.registrationMarks || opts.colorBars ||
+		   opts.pageInfo;
+}
+
+void ensureMarkSlug(ecs::CPage& page, const PdfExportOptions& opts) {
+	if (!wantsMarks(opts)) {
+		return;
+	}
+	const double k = unitToPoints(page.unit);
+	const float room = static_cast<float>((opts.markOffsetPt + opts.markLengthPt + 10.f) / k);
+	page.slugLeft = std::max(page.slugLeft, room);
+	page.slugRight = std::max(page.slugRight, room);
+	page.slugTop = std::max(page.slugTop, room);
+	page.slugBottom = std::max(page.slugBottom, room);
+}
+
+void markStroke(PageContentContext* cxt, double x0, double y0, double x1, double y1,
+				double width = 0.25) {
+	cxt->w(width);
+	cxt->RG(0.0, 0.0, 0.0);
+	cxt->m(x0, y0);
+	cxt->l(x1, y1);
+	cxt->S();
+}
+
+void markCropCorner(PageContentContext* cxt, double tx, double ty, double dx, double dy,
+					double offset, double length) {
+	markStroke(cxt, tx + dx * offset, ty, tx + dx * (offset + length), ty);
+	markStroke(cxt, tx, ty + dy * offset, tx, ty + dy * (offset + length));
+}
+
+void markRegistration(PageContentContext* cxt, double cx, double cy, double r) {
+	markStroke(cxt, cx - r, cy, cx + r, cy, 0.25);
+	markStroke(cxt, cx, cy - r, cx, cy + r, 0.25);
+	const double k = 0.5522847498 * r;
+	cxt->w(0.25);
+	cxt->RG(0.0, 0.0, 0.0);
+	cxt->m(cx + r, cy);
+	cxt->c(cx + r, cy + k, cx + k, cy + r, cx, cy + r);
+	cxt->c(cx - k, cy + r, cx - r, cy + k, cx - r, cy);
+	cxt->c(cx - r, cy - k, cx - k, cy - r, cx, cy - r);
+	cxt->c(cx + k, cy - r, cx + r, cy - k, cx + r, cy);
+	cxt->S();
+}
+
+void markFill(PageContentContext* cxt, double x, double y, double w, double h, double c, double m,
+			  double yel, double k) {
+	cxt->k(c, m, yel, k);
+	cxt->re(x, y, w, h);
+	cxt->f();
+}
+
+void emitPrinterMarks(PageContentContext* cxt, PDFWriter& pdf, const ecs::CPage& page,
+					  const PageMap& map, const PdfExportOptions& opts, const std::string& info) {
+	if (!wantsMarks(opts) || !cxt) {
+		return;
+	}
+	const double bleedL = static_cast<double>(page.bleedLeft) * map.k;
+	const double bleedR = static_cast<double>(page.bleedRight) * map.k;
+	const double bleedB = static_cast<double>(page.bleedBottom) * map.k;
+	const double bleedT = static_cast<double>(page.bleedTop) * map.k;
+	const double tL = map.trimLeft;
+	const double tB = map.trimBottom;
+	const double tR = tL + map.trimW;
+	const double tT = tB + map.trimH;
+	const double off = static_cast<double>(opts.markOffsetPt);
+	const double len = static_cast<double>(opts.markLengthPt);
+
+	if (opts.cropMarks) {
+		markCropCorner(cxt, tL, tB, -1.0, -1.0, off, len);
+		markCropCorner(cxt, tR, tB, 1.0, -1.0, off, len);
+		markCropCorner(cxt, tL, tT, -1.0, 1.0, off, len);
+		markCropCorner(cxt, tR, tT, 1.0, 1.0, off, len);
+	}
+	if (opts.bleedMarks && (bleedL + bleedR + bleedB + bleedT) > 0.1) {
+		const double bL = tL - bleedL;
+		const double bB = tB - bleedB;
+		const double bR = tR + bleedR;
+		const double bT = tT + bleedT;
+		markCropCorner(cxt, bL, bB, -1.0, -1.0, off * 0.5, len * 0.65);
+		markCropCorner(cxt, bR, bB, 1.0, -1.0, off * 0.5, len * 0.65);
+		markCropCorner(cxt, bL, bT, -1.0, 1.0, off * 0.5, len * 0.65);
+		markCropCorner(cxt, bR, bT, 1.0, 1.0, off * 0.5, len * 0.65);
+	}
+	if (opts.registrationMarks) {
+		const double r = 6.0;
+		const double gap = off + len * 0.35;
+		markRegistration(cxt, (tL + tR) * 0.5, tB - bleedB - gap - r, r);
+		markRegistration(cxt, (tL + tR) * 0.5, tT + bleedT + gap + r, r);
+		markRegistration(cxt, tL - bleedL - gap - r, (tB + tT) * 0.5, r);
+		markRegistration(cxt, tR + bleedR + gap + r, (tB + tT) * 0.5, r);
+	}
+	if (opts.colorBars) {
+		const double pw = 8.0;
+		const double ph = 6.0;
+		double x = tL + 12.0;
+		const double y = tT + bleedT + off * 0.4;
+		struct Patch {
+			double c, m, y, k;
+		};
+		const Patch patches[] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1},
+								 {0, 1, 1, 0}, {1, 0, 1, 0}, {1, 1, 0, 0}, {0, 0, 0, 0.5}};
+		for (const auto& p : patches) {
+			markFill(cxt, x, y, pw, ph, p.c, p.m, p.y, p.k);
+			x += pw + 1.0;
+		}
+	}
+	if (opts.pageInfo && !info.empty() && !opts.markFontPath.empty()) {
+		PDFUsedFont* font = pdf.GetFontForFile(opts.markFontPath);
+		if (font) {
+			AbstractContentContext::TextOptions opt(font, 7.0, AbstractContentContext::eGray, 0);
+			cxt->WriteText(tL, tB - bleedB - off - 10.0, info, opt);
+		}
+	}
+}
+
+struct EmitSheet {
+	entt::entity left{entt::null};
+	entt::entity right{entt::null};
+};
+
+std::vector<EmitSheet> buildSheets(const std::vector<entt::entity>& pages, bool spreads) {
+	std::vector<EmitSheet> sheets;
+	if (pages.empty()) {
+		return sheets;
+	}
+	if (!spreads) {
+		for (auto e : pages) {
+			sheets.push_back({entt::null, e});
+		}
+		return sheets;
+	}
+	sheets.push_back({entt::null, pages.front()});
+	for (size_t i = 1; i < pages.size(); i += 2) {
+		EmitSheet s;
+		s.left = pages[i];
+		s.right = (i + 1 < pages.size()) ? pages[i + 1] : entt::null;
+		sheets.push_back(s);
+	}
+	return sheets;
+}
+
 } // namespace
 
-bool writeFile(MEcs& ecs, const std::string& path) {
+bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts) {
 	if (path.empty()) {
 		spdlog::error("[rigPdf] empty path");
 		return false;
@@ -1001,6 +1177,8 @@ bool writeFile(MEcs& ecs, const std::string& path) {
 		std::filesystem::create_directories(parent, ec);
 	}
 
+	applyExportToProject(ecs, opts);
+
 	PDFWriter pdfWriter;
 	if (pdfWriter.StartPDF(path, ePDFVersion14) != PDFHummus::eSuccess) {
 		spdlog::error("[rigPdf] StartPDF failed path='{}'", path);
@@ -1016,31 +1194,23 @@ bool writeFile(MEcs& ecs, const std::string& path) {
 #endif
 
 	const auto all = ecs.getAllEntities();
-	for (auto pageEntity : pages) {
-		const auto& page = ecs.getComponent<ecs::CPage>(pageEntity);
-		std::string unit = page.unit;
-		if (unit.empty()) {
-			auto projects = ecs.view<ecs::CProject>();
-			for (auto p : projects) {
-				unit = projects.get<ecs::CProject>(p).defaultUnit;
-				break;
-			}
-		}
-		ecs::CPage pageCopy = page;
-		pageCopy.unit = unit;
-		const PageMap map = makeMap(pageCopy);
+	const auto sheets = buildSheets(pages, opts.spreads);
 
-		auto* pdfPage = new PDFPage();
-		setBoxes(pdfPage, pageCopy, map);
-		PageContentContext* cxt = pdfWriter.StartPageContentContext(pdfPage);
-		if (!cxt) {
-			spdlog::error("[rigPdf] StartPageContentContext failed");
-			delete pdfPage;
-			pdfWriter.EndPDF();
-			return false;
+	auto resolveUnit = [&](const ecs::CPage& page) {
+		if (!page.unit.empty()) {
+			return page.unit;
 		}
+		for (auto p : ecs.view<ecs::CProject>()) {
+			return ecs.getComponent<ecs::CProject>(p).defaultUnit;
+		}
+		return std::string("in");
+	};
 
-		// Paper / paths under text - page plates must not cover runs.
+	auto emitPageContent = [&](PageContentContext* cxt, PDFPage* pdfPage, entt::entity pageEntity,
+							   const PageMap& map) {
+		if (pageEntity == entt::null) {
+			return;
+		}
 		auto emitEntity = [&](entt::entity entity, bool texts) {
 			if (entity == pageEntity || hidden(ecs, entity) || !onPage(ecs, entity, pageEntity)) {
 				return;
@@ -1087,16 +1257,110 @@ bool writeFile(MEcs& ecs, const std::string& path) {
 		for (auto entity : all) {
 			emitEntity(entity, true);
 		}
+	};
 
-		if (pdfWriter.EndPageContentContext(cxt) != PDFHummus::eSuccess) {
-			spdlog::error("[rigPdf] EndPageContentContext failed");
-			pdfWriter.EndPDF();
-			return false;
+	for (const auto& sheet : sheets) {
+		const auto primary = sheet.right != entt::null ? sheet.right : sheet.left;
+		if (primary == entt::null) {
+			continue;
 		}
-		if (pdfWriter.WritePageAndRelease(pdfPage) != PDFHummus::eSuccess) {
-			spdlog::error("[rigPdf] WritePageAndRelease failed");
-			pdfWriter.EndPDF();
-			return false;
+		ecs::CPage combined = ecs.getComponent<ecs::CPage>(primary);
+		combined.unit = resolveUnit(combined);
+		ensureMarkSlug(combined, opts);
+
+		PageMap leftMap{};
+		PageMap rightMap{};
+		if (sheet.left != entt::null && sheet.right != entt::null) {
+			ecs::CPage leftPage = ecs.getComponent<ecs::CPage>(sheet.left);
+			ecs::CPage rightPage = ecs.getComponent<ecs::CPage>(sheet.right);
+			leftPage.unit = resolveUnit(leftPage);
+			rightPage.unit = resolveUnit(rightPage);
+			ensureMarkSlug(leftPage, opts);
+			ensureMarkSlug(rightPage, opts);
+			leftMap = makeMap(leftPage);
+			rightMap = makeMap(rightPage);
+			rightMap.trimLeft = leftMap.trimLeft + leftMap.trimW;
+			rightMap.trimBottom = leftMap.trimBottom;
+			combined.width = leftPage.width + rightPage.width;
+			combined.height = std::max(leftPage.height, rightPage.height);
+			combined.bleedLeft = leftPage.bleedLeft;
+			combined.bleedRight = rightPage.bleedRight;
+			combined.bleedTop = std::max(leftPage.bleedTop, rightPage.bleedTop);
+			combined.bleedBottom = std::max(leftPage.bleedBottom, rightPage.bleedBottom);
+			combined.slugLeft = leftPage.slugLeft;
+			combined.slugRight = rightPage.slugRight;
+			combined.slugTop = std::max(leftPage.slugTop, rightPage.slugTop);
+			combined.slugBottom = std::max(leftPage.slugBottom, rightPage.slugBottom);
+			combined.unit = leftPage.unit;
+			auto map = makeMap(combined);
+			map.trimW = leftMap.trimW + rightMap.trimW;
+			map.trimH = std::max(leftMap.trimH, rightMap.trimH);
+			leftMap.trimLeft = map.trimLeft;
+			leftMap.trimBottom = map.trimBottom;
+			rightMap.trimLeft = map.trimLeft + leftMap.trimW;
+			rightMap.trimBottom = map.trimBottom;
+
+			auto* pdfPage = new PDFPage();
+			setBoxes(pdfPage, combined, map);
+			PageContentContext* cxt = pdfWriter.StartPageContentContext(pdfPage);
+			if (!cxt) {
+				spdlog::error("[rigPdf] StartPageContentContext failed");
+				delete pdfPage;
+				pdfWriter.EndPDF();
+				return false;
+			}
+			emitPageContent(cxt, pdfPage, sheet.left, leftMap);
+			emitPageContent(cxt, pdfPage, sheet.right, rightMap);
+			if (opts.cropMarks) {
+				const double spineX = map.trimLeft + leftMap.trimW;
+				markStroke(cxt, spineX, map.trimBottom - 8.0, spineX, map.trimBottom, 0.2);
+				markStroke(cxt, spineX, map.trimBottom + map.trimH, spineX,
+						   map.trimBottom + map.trimH + 8.0, 0.2);
+			}
+			char label[160];
+			std::snprintf(label, sizeof(label), "%s  %s|%s",
+						  std::filesystem::path(path).filename().string().c_str(),
+						  ecs.getComponent<ecs::CPage>(sheet.left).name.c_str(),
+						  ecs.getComponent<ecs::CPage>(sheet.right).name.c_str());
+			emitPrinterMarks(cxt, pdfWriter, combined, map, opts, label);
+			if (pdfWriter.EndPageContentContext(cxt) != PDFHummus::eSuccess) {
+				spdlog::error("[rigPdf] EndPageContentContext failed");
+				pdfWriter.EndPDF();
+				return false;
+			}
+			if (pdfWriter.WritePageAndRelease(pdfPage) != PDFHummus::eSuccess) {
+				spdlog::error("[rigPdf] WritePageAndRelease failed");
+				pdfWriter.EndPDF();
+				return false;
+			}
+		} else {
+			ensureMarkSlug(combined, opts);
+			const PageMap map = makeMap(combined);
+			auto* pdfPage = new PDFPage();
+			setBoxes(pdfPage, combined, map);
+			PageContentContext* cxt = pdfWriter.StartPageContentContext(pdfPage);
+			if (!cxt) {
+				spdlog::error("[rigPdf] StartPageContentContext failed");
+				delete pdfPage;
+				pdfWriter.EndPDF();
+				return false;
+			}
+			emitPageContent(cxt, pdfPage, primary, map);
+			char label[160];
+			std::snprintf(label, sizeof(label), "%s  %s",
+						  std::filesystem::path(path).filename().string().c_str(),
+						  combined.name.c_str());
+			emitPrinterMarks(cxt, pdfWriter, combined, map, opts, label);
+			if (pdfWriter.EndPageContentContext(cxt) != PDFHummus::eSuccess) {
+				spdlog::error("[rigPdf] EndPageContentContext failed");
+				pdfWriter.EndPDF();
+				return false;
+			}
+			if (pdfWriter.WritePageAndRelease(pdfPage) != PDFHummus::eSuccess) {
+				spdlog::error("[rigPdf] WritePageAndRelease failed");
+				pdfWriter.EndPDF();
+				return false;
+			}
 		}
 	}
 
@@ -1104,7 +1368,8 @@ bool writeFile(MEcs& ecs, const std::string& path) {
 		spdlog::error("[rigPdf] EndPDF failed path='{}'", path);
 		return false;
 	}
-	spdlog::info("[rigPdf] wrote {} ({} page{})", path, pages.size(), pages.size() == 1 ? "" : "s");
+	spdlog::info("[rigPdf] wrote {} ({} sheet{}{})", path, sheets.size(),
+				 sheets.size() == 1 ? "" : "s", opts.spreads ? ", spreads" : "");
 	return true;
 }
 

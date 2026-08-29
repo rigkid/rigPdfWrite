@@ -21,7 +21,7 @@ void rigPdf::setup() {
 	spdlog::info("[rigPdf] setup (PDF emit)");
 }
 
-bool rigPdf::writeFile(const std::string& path) {
+bool rigPdf::writeFile(const std::string& path, const pdf::PdfExportOptions& opts) {
 	auto* engine = getEngine();
 	if (!engine) {
 		return false;
@@ -30,7 +30,7 @@ bool rigPdf::writeFile(const std::string& path) {
 	if (!ecs) {
 		return false;
 	}
-	return pdf::writeFile(*ecs, path);
+	return pdf::writeFile(*ecs, path, opts);
 }
 
 } // namespace rigkit

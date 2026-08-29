@@ -70,6 +70,12 @@ bool layoutText(VarFont::Face* face, const ecs::CText& text, float emPx,
 	}
 	syncFaceFromText(face, text);
 	VarFont::LayoutGlyphs(face, text.text.c_str(), emPx, 0.f, 0.f, out);
+	if (text.tracking != 0.f && out.size() > 1) {
+		const float extra = emPx * (text.tracking / 1000.f);
+		for (size_t i = 1; i < out.size(); ++i) {
+			out[i].x += extra * static_cast<float>(i);
+		}
+	}
 	return !out.empty();
 }
 
