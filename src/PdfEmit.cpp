@@ -1,5 +1,6 @@
 #include "PdfEmit.h"
 
+#include "ecs/MEcs.h"
 #include "CAssetRef.h"
 #include "CColor.h"
 #include "CDrawStyle.h"
@@ -13,7 +14,6 @@
 #include "CRelationship.h"
 #include "CText.h"
 #include "CTransform.h"
-#include "ecs/MEcs.h"
 
 #include "AbstractContentContext.h"
 #include "DictionaryContext.h"
@@ -28,12 +28,12 @@
 #include "PDFWriter.h"
 #include "PageContentContext.h"
 
+#include <glm/glm.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <glm/glm.hpp>
 #include <map>
 #include <spdlog/spdlog.h>
 #include <string>
@@ -451,8 +451,10 @@ void emitPath(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ecs:
 			const glm::dvec2 p{cmd.p.x, cmd.p.y};
 			const glm::dvec2 c1 = p0 + (2.0 / 3.0) * (c - p0);
 			const glm::dvec2 c2 = p + (2.0 / 3.0) * (c - p);
-			const auto pc1 = map.toPdf(xform(m, static_cast<float>(c1.x), static_cast<float>(c1.y)));
-			const auto pc2 = map.toPdf(xform(m, static_cast<float>(c2.x), static_cast<float>(c2.y)));
+			const auto pc1 =
+				map.toPdf(xform(m, static_cast<float>(c1.x), static_cast<float>(c1.y)));
+			const auto pc2 =
+				map.toPdf(xform(m, static_cast<float>(c2.x), static_cast<float>(c2.y)));
 			const auto pp = map.toPdf(xform(m, cmd.p.x, cmd.p.y));
 			cxt->c(pc1.x, pc1.y, pc2.x, pc2.y, pp.x, pp.y);
 			last = p;
@@ -640,7 +642,7 @@ void emitImage(PageContentContext* cxt, PDFWriter& pdf, MEcs& ecs, entt::entity 
 		spdlog::warn("[rigPdf] image dimensions unknown path='{}'", path);
 		return;
 	}
-	// Local rectangle + page transform (matches Relayout reader and Handle2D).
+	// Local rectangle + page transform (matches Relay reader and Handle2D).
 	const auto bl = map.toPdf(xform(m, rect.x, rect.y + rect.height));
 	const auto br = map.toPdf(xform(m, rect.x + rect.width, rect.y + rect.height));
 	const auto tl = map.toPdf(xform(m, rect.x, rect.y));
@@ -668,13 +670,18 @@ void emitText(PDFWriter& pdf, PageContentContext* cxt, MEcs& ecs, entt::entity e
 			  FaceCache& faces
 #endif
 ) {
-	(void)entity;
-	if (text.text.empty() || text.font == entt::null ||
-		!ecs.hasComponent<ecs::CAssetRef>(text.font)) {
+	if (text.text.empty()) {
+		return;
+	}
+	if (text.font == entt::null || !ecs.hasComponent<ecs::CAssetRef>(text.font)) {
+		spdlog::warn("[rigPdf] text '{}' ({}) has no font asset - skipped", text.text.substr(0, 32),
+					 ecs.entityName(entity));
 		return;
 	}
 	const auto& ref = ecs.getComponent<ecs::CAssetRef>(text.font);
 	if (ref.path.empty()) {
+		spdlog::warn("[rigPdf] text '{}' ({}) has a font asset with an empty path - skipped",
+					 text.text.substr(0, 32), ecs.entityName(entity));
 		return;
 	}
 
@@ -768,8 +775,7 @@ std::string buildXmpPacket(const ecs::CProject& project) {
 	const std::string author = xmlEscape(project.author);
 	const std::string created = xmlEscape(project.createdAt);
 	const std::string modified = xmlEscape(project.modifiedAt);
-	const std::string space =
-		xmlEscape(project.colorSpace.empty() ? "srgb" : project.colorSpace);
+	const std::string space = xmlEscape(project.colorSpace.empty() ? "srgb" : project.colorSpace);
 	std::string xmp;
 	xmp += "<?xpacket begin=\"\xEF\xBB\xBF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n";
 	xmp += "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n";
@@ -884,9 +890,8 @@ ObjectIDType writeIccProfile(PDFWriter& pdf, const std::string& path, int channe
 	dict->WriteKey("N");
 	dict->WriteIntegerValue(channels < 4 ? 3 : 4);
 	PDFStream* stream = oc.StartPDFStream(dict);
-	stream->GetWriteStream()->Write(
-		reinterpret_cast<const IOBasicTypes::Byte*>(bytes.data()),
-		static_cast<IOBasicTypes::LongBufferSizeType>(bytes.size()));
+	stream->GetWriteStream()->Write(reinterpret_cast<const IOBasicTypes::Byte*>(bytes.data()),
+									static_cast<IOBasicTypes::LongBufferSizeType>(bytes.size()));
 	oc.EndPDFStream(stream);
 	oc.EndIndirectObject();
 	return id;
@@ -905,8 +910,9 @@ ObjectIDType writeOutputIntent(PDFWriter& pdf, const ecs::CProject& project) {
 	}
 	const std::string condition =
 		project.outputCondition.empty() ? std::string("Custom") : project.outputCondition;
-	const std::string registry = project.outputRegistry.empty() ? std::string("http://www.color.org")
-																: project.outputRegistry;
+	const std::string registry = project.outputRegistry.empty()
+									 ? std::string("http://www.color.org")
+									 : project.outputRegistry;
 	ObjectsContext& oc = pdf.GetObjectsContext();
 	const ObjectIDType id = oc.StartNewIndirectObject();
 	DictionaryContext* dict = oc.StartDictionary();
@@ -1232,8 +1238,8 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 						 style, separations, overprints);
 			}
 			if (ecs.hasComponent<ecs::CEllipse>(entity) && hasPaint) {
-				emitEllipse(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CEllipse>(entity), m, map,
-							style, separations, overprints);
+				emitEllipse(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CEllipse>(entity), m,
+							map, style, separations, overprints);
 			}
 			if (ecs.hasComponent<ecs::CLine>(entity) && hasPaint) {
 				emitLine(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CLine>(entity), m, map,
