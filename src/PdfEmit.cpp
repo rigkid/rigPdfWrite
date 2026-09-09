@@ -189,6 +189,23 @@ void fromColor(ColorSlot& slot, const ecs::CColor& color) {
 	slot.overprintStroke = color.overprintStroke;
 }
 
+/// Text ink: CText.rgba is the screen value; a CPaintFill on the same entity
+/// upgrades it to the paint's exact cmyk / separation, matching shape fills.
+ColorSlot textFillSlot(MEcs& ecs, entt::entity entity, const ecs::CText& text) {
+	ColorSlot slot;
+	slot.on = true;
+	slot.r = std::clamp(text.rgba.r, 0.f, 1.f);
+	slot.g = std::clamp(text.rgba.g, 0.f, 1.f);
+	slot.b = std::clamp(text.rgba.b, 0.f, 1.f);
+	if (ecs.hasComponent<ecs::CPaintFill>(entity)) {
+		const auto paint = ecs.getComponent<ecs::CPaintFill>(entity).paint;
+		if (paint != entt::null && ecs.hasComponent<ecs::CColor>(paint)) {
+			fromColor(slot, ecs.getComponent<ecs::CColor>(paint));
+		}
+	}
+	return slot;
+}
+
 ResolvedStyle resolveStyle(MEcs& ecs, entt::entity entity) {
 	ResolvedStyle out;
 	if (ecs.hasComponent<ecs::CDrawStyle>(entity)) {
@@ -551,43 +568,6 @@ struct FaceCache {
 	}
 };
 
-bool emitTextShaped(PDFWriter& pdf, PageContentContext* cxt, const ecs::CText& text,
-					const std::string& fontPath, const glm::mat4& m, const PageMap& map,
-					FaceCache& faces) {
-	VarFont::Face* face = faces.get(fontPath);
-	if (!face) {
-		return false;
-	}
-	PDFUsedFont* font = pdf.GetFontForFile(fontPath);
-	if (!font) {
-		spdlog::warn("[rigPdf] GetFontForFile failed path='{}'", fontPath);
-		return false;
-	}
-
-	std::vector<VarFont::PlacedGlyph> glyphs;
-	if (!layoutText(face, text, text.fontSize, glyphs)) {
-		return false;
-	}
-
-	const double size = static_cast<double>(text.fontSize) * map.k;
-	cxt->BT();
-	cxt->rg(static_cast<double>(std::clamp(text.rgba.r, 0.f, 1.f)),
-			static_cast<double>(std::clamp(text.rgba.g, 0.f, 1.f)),
-			static_cast<double>(std::clamp(text.rgba.b, 0.f, 1.f)));
-	cxt->Tf(font, size);
-	for (const auto& g : glyphs) {
-		if (g.glyph_index == 0 || g.glyph_index > 0xffffu) {
-			continue;
-		}
-		const auto p = map.toPdf(xform(m, g.x, g.y));
-		cxt->Tm(1.0, 0.0, 0.0, 1.0, p.x, p.y);
-		GlyphUnicodeMappingList run;
-		run.push_back(GlyphUnicodeMapping(static_cast<unsigned short>(g.glyph_index), 0ul));
-		cxt->Tj(run);
-	}
-	cxt->ET();
-	return true;
-}
 #endif
 
 std::string resolveImagePath(MEcs& ecs, const std::string& path) {
@@ -663,8 +643,9 @@ void emitImage(PageContentContext* cxt, PDFWriter& pdf, MEcs& ecs, entt::entity 
 	}
 }
 
-void emitText(PDFWriter& pdf, PageContentContext* cxt, MEcs& ecs, entt::entity entity,
-			  const ecs::CText& text, const glm::mat4& m, const PageMap& map
+void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
+			  entt::entity entity, const ecs::CText& text, const glm::mat4& m, const PageMap& map,
+			  SeparationCache& seps
 #if RIGPDF_HAS_VARFONT
 			  ,
 			  FaceCache& faces
@@ -700,16 +681,18 @@ void emitText(PDFWriter& pdf, PageContentContext* cxt, MEcs& ecs, entt::entity e
 		return;
 	}
 	// Page-unit size to PDF points via map.k (same as path geometry).
-	// Prefer WriteText so PDFHummus maps UTF-8 to glyph codes; the shaped
-	// GlyphUnicodeMapping path needs per-glyph unicode PlacedGlyph does not carry.
+	// Tj(string) keeps PDFHummus's UTF-8 to glyph mapping (same as WriteText);
+	// writing the text object by hand lets applySlot set the exact ink -
+	// cmyk / spot separation from a CPaintFill instead of WriteText's RGB.
 	const auto p = map.toPdf(xform(m, 0.f, 0.f));
 	const double size = static_cast<double>(text.fontSize) * map.k;
-	unsigned long rgb = 0;
-	rgb |= static_cast<unsigned long>(std::lround(std::clamp(text.rgba.r, 0.f, 1.f) * 255.f)) << 16;
-	rgb |= static_cast<unsigned long>(std::lround(std::clamp(text.rgba.g, 0.f, 1.f) * 255.f)) << 8;
-	rgb |= static_cast<unsigned long>(std::lround(std::clamp(text.rgba.b, 0.f, 1.f) * 255.f));
-	AbstractContentContext::TextOptions opt(font, size, AbstractContentContext::eRGB, rgb);
-	cxt->WriteText(p.x, p.y, text.text, opt);
+	const ColorSlot ink = textFillSlot(ecs, entity, text);
+	cxt->BT();
+	applySlot(cxt, page, pdf, ink, false, seps);
+	cxt->Tf(font, size);
+	cxt->Tm(1.0, 0.0, 0.0, 1.0, p.x, p.y);
+	cxt->Tj(text.text);
+	cxt->ET();
 }
 
 void writeInfo(PDFWriter& pdf, MEcs& ecs) {
@@ -1249,7 +1232,8 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 				emitImage(cxt, pdfWriter, ecs, entity, m, map);
 			}
 			if (isText) {
-				emitText(pdfWriter, cxt, ecs, entity, ecs.getComponent<ecs::CText>(entity), m, map
+				emitText(pdfWriter, cxt, pdfPage, ecs, entity, ecs.getComponent<ecs::CText>(entity),
+						 m, map, separations
 #if RIGPDF_HAS_VARFONT
 						 ,
 						 faces
