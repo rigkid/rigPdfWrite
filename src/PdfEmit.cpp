@@ -938,7 +938,8 @@ PageMap makeMap(const ecs::CPage& page) {
 	std::string unit = page.unit;
 	PageMap map;
 	map.k = unitToPoints(unit);
-	map.originAnchor = page.originAnchor;
+	// CPage no longer stores an anchor. Absent anchor is top-left, which is
+	// PageMap's default.
 	const double bleedL = static_cast<double>(page.bleedLeft) * map.k;
 	const double bleedR = static_cast<double>(page.bleedRight) * map.k;
 	const double bleedB = static_cast<double>(page.bleedBottom) * map.k;
