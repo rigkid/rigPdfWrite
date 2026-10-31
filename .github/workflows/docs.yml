@@ -14,5 +14,5 @@ jobs:
   docs:
     uses: rigkid/RigKit/.github/workflows/pack-docs.yml@main
     with:
-      pack: rigPdf
+      pack: rigPdfWrite
     secrets: inherit

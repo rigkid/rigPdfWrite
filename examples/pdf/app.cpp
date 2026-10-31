@@ -1,5 +1,20 @@
 #include "app.h"
 
+#include "rigPdfWrite.h"
+
+#include "CAssetRef.h"
+#include "CColor.h"
+#include "CPage.h"
+#include "CProject.h"
+#include "CText.h"
+#include "core/pack/MPack.h"
+#include "core/util/AppPaths.h"
+#include "packs/rigColorspace/src/rigColorspace.h"
+#include "packs/rigComponent/src/rigComponent.h"
+#include "packs/rigProject/src/rigProject.h"
+#include "packs/rigSystems/src/rigSystems.h"
+#include "rig/create.h"
+
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -13,7 +28,7 @@
 PdfApp::PdfApp() {
 	window().width = 420;
 	window().height = 600;
-	window().title = "rigPdf - pdf";
+	window().title = "rigPdfWrite - pdf";
 	settings().appName = "pdf";
 }
 
@@ -23,7 +38,7 @@ void PdfApp::parseCommandLineArgs(const rigkit::CommandLineArgs& args) {
 		m_smoke = true;
 	}
 	if (args.hasFlag("help") || args.hasFlag("h")) {
-		std::cout << "pdf - rigPdf example (A4 page emit)\n\n"
+		std::cout << "pdf - rigPdfWrite example (A4 page emit)\n\n"
 				  << "  --smoke-pdf    Write a PDF next to the exe and exit\n"
 				  << "  --help\n";
 		std::exit(0);
@@ -42,7 +57,7 @@ void PdfApp::setup() {
 	packs->registerPack<rigkit::rigSystems>();
 	packs->registerPack<rigkit::rigProject>();
 	packs->registerPack<rigkit::rigColorspace>();
-	auto pdfPack = std::make_shared<rigkit::rigPdf>();
+	auto pdfPack = std::make_shared<rigkit::rigPdfWrite>();
 	packs->registerPack(pdfPack);
 	packs->initAll();
 	packs->setupAll();
@@ -54,7 +69,7 @@ void PdfApp::setup() {
 
 	auto project = ecs->createEntity("project");
 	rigkit::ecs::CProject meta;
-	meta.title = "rigPdf example";
+	meta.title = "rigPdfWrite example";
 	meta.author = "RigKit";
 	meta.defaultUnit = "mm";
 	meta.colorSpace = "srgb";

@@ -6,6 +6,7 @@
 #include "CDrawStyle.h"
 #include "CEllipse.h"
 #include "CLayer.h"
+#include "CLayout.h"
 #include "CLine.h"
 #include "CPage.h"
 #include "CPath.h"
@@ -405,11 +406,11 @@ void applyStyle(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const Re
 	}
 }
 
-void paint(PageContentContext* cxt, const ResolvedStyle& style) {
+void paint(PageContentContext* cxt, const ResolvedStyle& style, bool evenOdd = false) {
 	if (style.fill.on && style.stroke.on) {
-		cxt->B();
+		evenOdd ? cxt->BStar() : cxt->B();
 	} else if (style.fill.on) {
-		cxt->f();
+		evenOdd ? cxt->fStar() : cxt->f();
 	} else if (style.stroke.on) {
 		cxt->S();
 	} else {
@@ -483,7 +484,7 @@ void emitPath(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ecs:
 		}
 	}
 	if (style) {
-		paint(cxt, *style);
+		paint(cxt, *style, path.evenOdd);
 	}
 }
 
@@ -559,10 +560,10 @@ struct FaceCache {
 		char err[256] = {};
 		VarFont::Face* face = VarFont::LoadFace(path.c_str(), err, (int)sizeof(err));
 		if (!face) {
-			spdlog::warn("[rigPdf] LoadFace failed for '{}': {}", path, err);
+			spdlog::warn("[rigPdfWrite] LoadFace failed for '{}': {}", path, err);
 			return nullptr;
 		}
-		spdlog::info("[rigPdf] face '{}' kerning={}", path, VarFont::GetKerningEngineLabel(face));
+		spdlog::info("[rigPdfWrite] face '{}' kerning={}", path, VarFont::GetKerningEngineLabel(face));
 		faces[path] = face;
 		return face;
 	}
@@ -614,12 +615,12 @@ void emitImage(PageContentContext* cxt, PDFWriter& pdf, MEcs& ecs, entt::entity 
 	const std::string path = resolveImagePath(ecs, ref.path);
 	std::error_code ec;
 	if (path.empty() || !std::filesystem::exists(path, ec)) {
-		spdlog::warn("[rigPdf] image missing path='{}'", ref.path);
+		spdlog::warn("[rigPdfWrite] image missing path='{}'", ref.path);
 		return;
 	}
 	const auto dims = pdf.GetImageDimensions(path);
 	if (dims.first <= 0.0 || dims.second <= 0.0) {
-		spdlog::warn("[rigPdf] image dimensions unknown path='{}'", path);
+		spdlog::warn("[rigPdfWrite] image dimensions unknown path='{}'", path);
 		return;
 	}
 	// Local rectangle + page transform (matches Relay reader and Handle2D).
@@ -639,7 +640,7 @@ void emitImage(PageContentContext* cxt, PDFWriter& pdf, MEcs& ecs, entt::entity 
 	opt.fitProportional = false;
 	opt.fitPolicy = AbstractContentContext::eAlways;
 	if (cxt->DrawImage(bl.x, bl.y, path, opt) != PDFHummus::eSuccess) {
-		spdlog::warn("[rigPdf] DrawImage failed path='{}'", path);
+		spdlog::warn("[rigPdfWrite] DrawImage failed path='{}'", path);
 	}
 }
 
@@ -655,13 +656,13 @@ void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 		return;
 	}
 	if (text.font == entt::null || !ecs.hasComponent<ecs::CAssetRef>(text.font)) {
-		spdlog::warn("[rigPdf] text '{}' ({}) has no font asset - skipped", text.text.substr(0, 32),
+		spdlog::warn("[rigPdfWrite] text '{}' ({}) has no font asset - skipped", text.text.substr(0, 32),
 					 ecs.entityName(entity));
 		return;
 	}
 	const auto& ref = ecs.getComponent<ecs::CAssetRef>(text.font);
 	if (ref.path.empty()) {
-		spdlog::warn("[rigPdf] text '{}' ({}) has a font asset with an empty path - skipped",
+		spdlog::warn("[rigPdfWrite] text '{}' ({}) has a font asset with an empty path - skipped",
 					 text.text.substr(0, 32), ecs.entityName(entity));
 		return;
 	}
@@ -677,7 +678,7 @@ void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 
 	PDFUsedFont* font = pdf.GetFontForFile(fontPath);
 	if (!font) {
-		spdlog::warn("[rigPdf] font not loaded path='{}'", fontPath);
+		spdlog::warn("[rigPdfWrite] font not loaded path='{}'", fontPath);
 		return;
 	}
 	// Page-unit size to PDF points via map.k (same as path geometry).
@@ -693,12 +694,45 @@ void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 	cxt->Tm(1.0, 0.0, 0.0, 1.0, p.x, p.y);
 	cxt->Tj(text.text);
 	cxt->ET();
+	if (text.underline || text.strikeThrough) {
+		double advance = 0.0;
+#if RIGPDF_HAS_VARFONT
+		if (auto* face = faces.get(fontPath)) {
+			constexpr float kRefEm = 64.f;
+			advance = static_cast<double>(VarFont::CalcTextWidth(face, kRefEm, text.text.c_str()) *
+										  (text.fontSize / kRefEm)) *
+					  map.k;
+		}
+#endif
+		if (advance <= 0.0) {
+			advance = size * 0.5 * static_cast<double>(text.text.size());
+		}
+		if (text.tracking != 0.f && text.text.size() > 1) {
+			advance += size * static_cast<double>(text.tracking / 1000.f) *
+					   static_cast<double>(text.text.size() - 1);
+		}
+		const double thick = std::max(0.4, size * 0.06);
+		applySlot(cxt, page, pdf, ink, true, seps);
+		cxt->w(thick);
+		cxt->J(0);
+		auto strokeAt = [&](double y) {
+			cxt->m(p.x, y);
+			cxt->l(p.x + advance, y);
+			cxt->S();
+		};
+		if (text.underline) {
+			strokeAt(p.y - size * 0.12);
+		}
+		if (text.strikeThrough) {
+			strokeAt(p.y + size * 0.28);
+		}
+	}
 }
 
 void writeInfo(PDFWriter& pdf, MEcs& ecs) {
 	auto view = ecs.view<ecs::CProject>();
 	InfoDictionary& info = pdf.GetDocumentContext().GetTrailerInformation().GetInfo();
-	info.Producer = PDFTextString("rigPdf");
+	info.Producer = PDFTextString("rigPdfWrite");
 	info.Creator = PDFTextString("RigKit");
 	for (auto entity : view) {
 		const auto& project = view.get<ecs::CProject>(entity);
@@ -789,7 +823,7 @@ std::string buildXmpPacket(const ecs::CProject& project) {
 		xmp += modified;
 		xmp += "</xmp:ModifyDate>\n";
 	}
-	xmp += "<pdf:Producer>rigPdf</pdf:Producer>\n";
+	xmp += "<pdf:Producer>rigPdfWrite</pdf:Producer>\n";
 	xmp += "<pdf:Creator>RigKit</pdf:Creator>\n";
 	xmp += "<rig:colorSpace>";
 	xmp += space;
@@ -859,12 +893,12 @@ int iccChannelsFor(const ecs::CProject& project) {
 ObjectIDType writeIccProfile(PDFWriter& pdf, const std::string& path, int channels = 3) {
 	std::ifstream in(path, std::ios::binary);
 	if (!in) {
-		spdlog::warn("[rigPdf] outputProfile not readable path='{}'", path);
+		spdlog::warn("[rigPdfWrite] outputProfile not readable path='{}'", path);
 		return 0;
 	}
 	std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 	if (bytes.empty()) {
-		spdlog::warn("[rigPdf] outputProfile empty path='{}'", path);
+		spdlog::warn("[rigPdfWrite] outputProfile empty path='{}'", path);
 		return 0;
 	}
 	ObjectsContext& oc = pdf.GetObjectsContext();
@@ -888,7 +922,7 @@ ObjectIDType writeOutputIntent(PDFWriter& pdf, const ecs::CProject& project) {
 	if (!project.outputProfile.empty()) {
 		profileId = writeIccProfile(pdf, project.outputProfile, iccChannelsFor(project));
 	} else {
-		spdlog::warn("[rigPdf] pdfX set without outputProfile - OutputIntent has no "
+		spdlog::warn("[rigPdfWrite] pdfX set without outputProfile - OutputIntent has no "
 					 "DestOutputProfile (not a full PDF/X-1a package)");
 	}
 	const std::string condition =
@@ -1139,7 +1173,7 @@ std::vector<EmitSheet> buildSheets(const std::vector<entt::entity>& pages, bool 
 
 bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts) {
 	if (path.empty()) {
-		spdlog::error("[rigPdf] empty path");
+		spdlog::error("[rigPdfWrite] empty path");
 		return false;
 	}
 
@@ -1154,7 +1188,7 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 		}
 	}
 	if (pages.empty()) {
-		spdlog::error("[rigPdf] no CPage");
+		spdlog::error("[rigPdfWrite] no CPage");
 		return false;
 	}
 	std::sort(pages.begin(), pages.end(), [&](entt::entity a, entt::entity b) {
@@ -1171,7 +1205,7 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 
 	PDFWriter pdfWriter;
 	if (pdfWriter.StartPDF(path, ePDFVersion14) != PDFHummus::eSuccess) {
-		spdlog::error("[rigPdf] StartPDF failed path='{}'", path);
+		spdlog::error("[rigPdfWrite] StartPDF failed path='{}'", path);
 		return false;
 	}
 	writeInfo(pdfWriter, ecs);
@@ -1183,7 +1217,31 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 	FaceCache faces;
 #endif
 
-	const auto all = ecs.getAllEntities();
+	auto all = ecs.getAllEntities();
+	// Same stacking the page reader uses: document layer, then CLayer.order.
+	auto layerOrderOf = [&](entt::entity e) {
+		if (ecs.hasComponent<ecs::CLayerRef>(e)) {
+			const auto layer = ecs.getComponent<ecs::CLayerRef>(e).layer;
+			if (layer != entt::null && ecs.registry().valid(layer) &&
+				ecs.hasComponent<ecs::CDocumentLayer>(layer)) {
+				return ecs.getComponent<ecs::CDocumentLayer>(layer).order;
+			}
+		}
+		return 0;
+	};
+	std::sort(all.begin(), all.end(), [&](entt::entity a, entt::entity b) {
+		const int da = layerOrderOf(a);
+		const int db = layerOrderOf(b);
+		if (da != db) {
+			return da < db;
+		}
+		const int oa = ecs.hasComponent<ecs::CLayer>(a) ? ecs.getComponent<ecs::CLayer>(a).order : 0;
+		const int ob = ecs.hasComponent<ecs::CLayer>(b) ? ecs.getComponent<ecs::CLayer>(b).order : 0;
+		if (oa != ob) {
+			return oa < ob;
+		}
+		return static_cast<uint32_t>(a) < static_cast<uint32_t>(b);
+	});
 	const auto sheets = buildSheets(pages, opts.spreads);
 
 	auto resolveUnit = [&](const ecs::CPage& page) {
@@ -1201,14 +1259,11 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 		if (pageEntity == entt::null) {
 			return;
 		}
-		auto emitEntity = [&](entt::entity entity, bool texts) {
+		for (auto entity : all) {
 			if (entity == pageEntity || hidden(ecs, entity) || !onPage(ecs, entity, pageEntity)) {
-				return;
+				continue;
 			}
 			const bool isText = ecs.hasComponent<ecs::CText>(entity);
-			if (texts != isText) {
-				return;
-			}
 			const glm::mat4 m = pageLocalMatrix(ecs, entity, pageEntity);
 			const ResolvedStyle style = resolveStyle(ecs, entity);
 			const bool hasPaint = style.fill.on || style.stroke.on;
@@ -1229,7 +1284,7 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 				emitLine(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CLine>(entity), m, map,
 						 style, separations, overprints);
 			}
-			if (!texts && isImageFrame(ecs, entity)) {
+			if (!isText && isImageFrame(ecs, entity)) {
 				emitImage(cxt, pdfWriter, ecs, entity, m, map);
 			}
 			if (isText) {
@@ -1241,12 +1296,6 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 #endif
 				);
 			}
-		};
-		for (auto entity : all) {
-			emitEntity(entity, false);
-		}
-		for (auto entity : all) {
-			emitEntity(entity, true);
 		}
 	};
 
@@ -1295,7 +1344,7 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 			setBoxes(pdfPage, combined, map);
 			PageContentContext* cxt = pdfWriter.StartPageContentContext(pdfPage);
 			if (!cxt) {
-				spdlog::error("[rigPdf] StartPageContentContext failed");
+				spdlog::error("[rigPdfWrite] StartPageContentContext failed");
 				delete pdfPage;
 				pdfWriter.EndPDF();
 				return false;
@@ -1315,12 +1364,12 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 						  ecs.getComponent<ecs::CPage>(sheet.right).name.c_str());
 			emitPrinterMarks(cxt, pdfWriter, combined, map, opts, label);
 			if (pdfWriter.EndPageContentContext(cxt) != PDFHummus::eSuccess) {
-				spdlog::error("[rigPdf] EndPageContentContext failed");
+				spdlog::error("[rigPdfWrite] EndPageContentContext failed");
 				pdfWriter.EndPDF();
 				return false;
 			}
 			if (pdfWriter.WritePageAndRelease(pdfPage) != PDFHummus::eSuccess) {
-				spdlog::error("[rigPdf] WritePageAndRelease failed");
+				spdlog::error("[rigPdfWrite] WritePageAndRelease failed");
 				pdfWriter.EndPDF();
 				return false;
 			}
@@ -1331,7 +1380,7 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 			setBoxes(pdfPage, combined, map);
 			PageContentContext* cxt = pdfWriter.StartPageContentContext(pdfPage);
 			if (!cxt) {
-				spdlog::error("[rigPdf] StartPageContentContext failed");
+				spdlog::error("[rigPdfWrite] StartPageContentContext failed");
 				delete pdfPage;
 				pdfWriter.EndPDF();
 				return false;
@@ -1343,12 +1392,12 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 						  combined.name.c_str());
 			emitPrinterMarks(cxt, pdfWriter, combined, map, opts, label);
 			if (pdfWriter.EndPageContentContext(cxt) != PDFHummus::eSuccess) {
-				spdlog::error("[rigPdf] EndPageContentContext failed");
+				spdlog::error("[rigPdfWrite] EndPageContentContext failed");
 				pdfWriter.EndPDF();
 				return false;
 			}
 			if (pdfWriter.WritePageAndRelease(pdfPage) != PDFHummus::eSuccess) {
-				spdlog::error("[rigPdf] WritePageAndRelease failed");
+				spdlog::error("[rigPdfWrite] WritePageAndRelease failed");
 				pdfWriter.EndPDF();
 				return false;
 			}
@@ -1356,10 +1405,10 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 	}
 
 	if (pdfWriter.EndPDF() != PDFHummus::eSuccess) {
-		spdlog::error("[rigPdf] EndPDF failed path='{}'", path);
+		spdlog::error("[rigPdfWrite] EndPDF failed path='{}'", path);
 		return false;
 	}
-	spdlog::info("[rigPdf] wrote {} ({} sheet{}{})", path, sheets.size(),
+	spdlog::info("[rigPdfWrite] wrote {} ({} sheet{}{})", path, sheets.size(),
 				 sheets.size() == 1 ? "" : "s", opts.spreads ? ", spreads" : "");
 	return true;
 }

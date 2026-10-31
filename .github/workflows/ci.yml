@@ -6,7 +6,7 @@ on:
     branches: [ main ]
 
 env:
-  PACK: rigPdf
+  PACK: rigPdfWrite
   EXAMPLE: pdf
 
 jobs:

@@ -1,7 +1,6 @@
 #pragma once
 
-
-
+#include "core/U_core.h"
 
 class PdfApp : public rigkit::IApp {
   public:

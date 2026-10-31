@@ -2,13 +2,13 @@
   "name": "pdf",
   "version": "0.1.0",
   "license": "MIT",
-  "description": "rigPdf example - A4 page emit (paths, Separation, PDF/X, shaped CText).",
-  "window": { "width": 420, "height": 600, "title": "rigPdf - pdf" },
+  "description": "rigPdfWrite example - A4 page emit (paths, Separation, PDF/X, shaped CText).",
+  "window": { "width": 420, "height": 600, "title": "rigPdfWrite - pdf" },
   "dependencies": [
     { "name": "rigComponent", "url": "https://github.com/rigkid/rigComponent.git", "ref": "main" },
     { "name": "rigSystems", "url": "https://github.com/rigkid/rigSystems.git", "ref": "main" },
     { "name": "rigProject", "url": "https://github.com/rigkid/rigProject.git", "ref": "main" },
     { "name": "rigColorspace", "url": "https://github.com/rigkid/rigColorspace.git", "ref": "main" },
-    { "name": "rigPdf", "url": "https://github.com/rigkid/rigPdf.git", "ref": "main" }
+    { "name": "rigPdfWrite", "url": "https://github.com/rigkid/rigPdfWrite.git", "ref": "main" }
   ]
 }

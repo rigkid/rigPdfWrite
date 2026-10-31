@@ -5,7 +5,7 @@ include(FetchContent)
 
 # Print export does not need PDF 2.0 encryption; skip OpenSSL on Pi/desktop.
 set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
-set(PDFHUMMUS_NO_OPENSSL TRUE CACHE BOOL "rigPdf: no OpenSSL" FORCE)
+set(PDFHUMMUS_NO_OPENSSL TRUE CACHE BOOL "rigPdfWrite: no OpenSSL" FORCE)
 
 FetchContent_Declare(
 	PDFHummus
@@ -53,23 +53,23 @@ set(RIGPDF_HAS_VARFONT FALSE)
 if(TARGET imvarfont_core)
 	set(RIGPDF_HAS_VARFONT TRUE)
 else()
-	message(STATUS "rigPdf: imvarfont_core unavailable - CText falls back to WriteText")
+	message(STATUS "rigPdfWrite: imvarfont_core unavailable - CText falls back to WriteText")
 endif()
 
-set(_rigPdf_sources
-	src/rigPdf.cpp
-	src/rigPdf.h
+set(_rigPdfWrite_sources
+	src/rigPdfWrite.cpp
+	src/rigPdfWrite.h
 	src/PdfEmit.cpp
 	src/PdfEmit.h
 )
 if(RIGPDF_HAS_VARFONT)
-	list(APPEND _rigPdf_sources
+	list(APPEND _rigPdfWrite_sources
 		src/PdfShape.cpp
 		src/PdfShape.h
 	)
 endif()
 
-add_library(${PACK_NAME} STATIC ${_rigPdf_sources})
+add_library(${PACK_NAME} STATIC ${_rigPdfWrite_sources})
 target_link_libraries(${PACK_NAME} PUBLIC rigkit)
 if(TARGET rigComponent)
 	target_link_libraries(${PACK_NAME} PUBLIC rigComponent)
@@ -85,11 +85,15 @@ if(TARGET PDFHummus::PDFWriter)
 elseif(TARGET PDFWriter)
 	target_link_libraries(${PACK_NAME} PRIVATE PDFWriter)
 else()
-	message(FATAL_ERROR "rigPdf: PDF-Writer target not found after FetchContent")
+	message(FATAL_ERROR "rigPdfWrite: PDF-Writer target not found after FetchContent")
 endif()
 target_include_directories(${PACK_NAME} PUBLIC
 	$<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/src>
 )
+set(_rigLayoutComponent_src "${CMAKE_CURRENT_LIST_DIR}/../rigLayoutComponent/src")
+if(EXISTS "${_rigLayoutComponent_src}/CLayout.h")
+	target_include_directories(${PACK_NAME} PRIVATE "${_rigLayoutComponent_src}")
+endif()
 
 if(RIGPDF_HAS_VARFONT)
 	set(_rigComponent_src "${CMAKE_CURRENT_LIST_DIR}/../rigComponent/src")
@@ -101,7 +105,7 @@ if(RIGPDF_HAS_VARFONT)
 		target_link_libraries(${PACK_NAME} PRIVATE imvarfont_gl_stub)
 	endif()
 	target_compile_definitions(${PACK_NAME} PRIVATE RIGPDF_HAS_VARFONT=1)
-	message(STATUS "rigPdf: shaped CText via imvarfont_core")
+	message(STATUS "rigPdfWrite: shaped CText via imvarfont_core")
 endif()
 
 message(STATUS "Configured pack: ${PACK_NAME} (PDF emit via PDF-Writer)")

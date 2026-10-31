@@ -1,4 +1,4 @@
-# rigPdf
+# rigPdfWrite
 
 PDF emit from existing page / path / text POD. Vendors [PDF-Writer](https://github.com/galkahana/PDF-Writer) (Apache-2.0) inside the pack. Leaf - nothing else should depend on it.
 
@@ -14,7 +14,7 @@ When ImVarFont or FreeType is missing at configure time, `CText` falls back to H
 Hummus types stay in the pack `.cpp`.
 
 ```cpp
-auto pdf = std::make_shared<rigkit::rigPdf>();
+auto pdf = std::make_shared<rigkit::rigPdfWrite>();
 packs->registerPack(pdf);
 packs->initAll();
 packs->setupAll();
@@ -38,13 +38,13 @@ A no-op `varfont_gl` stub links so core does not pull OpenGL into this leaf.
 ## Example
 
 ```bash
-cmake -S packs/rigPdf/examples/pdf -B packs/rigPdf/examples/pdf/build -DIMVARFONT_ROOT=../ImVarFont
-cmake --build packs/rigPdf/examples/pdf/build --target pdf
-./packs/rigPdf/examples/pdf/build/bin/pdf --smoke-pdf
+cmake -S packs/rigPdfWrite/examples/pdf -B packs/rigPdfWrite/examples/pdf/build -DIMVARFONT_ROOT=../ImVarFont
+cmake --build packs/rigPdfWrite/examples/pdf/build --target pdf
+./packs/rigPdfWrite/examples/pdf/build/bin/pdf --smoke-pdf
 ```
 
 Writes `<exeDir>/data/export/page.pdf`. Example ships `data/fonts/RobotoFlex.ttf` and a `CText` run with `features=liga`.
 
 **Pi risk:** FetchContent pulls PDF-Writer + bundled FreeType/zlib/libpng/libjpeg. Compiles on arm64; first configure is heavy. OpenSSL is off (`PDFHUMMUS_NO_OPENSSL`). System FreeType (+ optional HarfBuzz) add another link path for shaping.
 
-[API/docs](https://rigkid.github.io/rigPdf/)
+[API/docs](https://rigkid.github.io/rigPdfWrite/)

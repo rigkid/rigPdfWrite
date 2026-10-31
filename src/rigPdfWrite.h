@@ -20,9 +20,9 @@ class MEcs;
  * When ImVarFont + FreeType are available, `CText` is shaped with
  * `varfont_core` (optional system HarfBuzz) before glyph emit - no OpenGL.
  */
-class rigPdf : public IPack {
+class rigPdfWrite : public IPack {
   public:
-	rigPdf();
+	rigPdfWrite();
 	bool init() override;
 	void setup() override;
 
