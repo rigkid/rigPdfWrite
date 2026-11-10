@@ -644,6 +644,110 @@ void emitImage(PageContentContext* cxt, PDFWriter& pdf, MEcs& ecs, entt::entity 
 	}
 }
 
+#if RIGPDF_HAS_VARFONT
+bool emitTextOutlines(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, MEcs& ecs,
+					  entt::entity entity, const ecs::CText& text, const glm::mat4& m,
+					  const PageMap& map, SeparationCache& seps, FaceCache& faces,
+					  const std::string& fontPath) {
+	VarFont::Face* face = faces.get(fontPath);
+	if (!face) {
+		return false;
+	}
+	std::vector<VarFont::PlacedGlyph> glyphs;
+	if (!layoutText(face, text, text.fontSize, glyphs)) {
+		return false;
+	}
+	const float upm = faceUnitsPerEm(face);
+	if (upm <= 0.f) {
+		return false;
+	}
+	const float scale = text.fontSize / upm;
+	const float asc = faceAscenderPx(face, text.fontSize);
+	const ColorSlot ink = textFillSlot(ecs, entity, text);
+	applySlot(cxt, page, pdf, ink, false, seps);
+
+	bool any = false;
+	std::vector<GlyphPathCmd> outline;
+	for (const auto& g : glyphs) {
+		if (!glyphOutline(face, g.glyph_index, outline)) {
+			continue;
+		}
+		// LayoutGlyphs y is the DrawString baseline (origin + ascender). CText
+		// transform is the PDF baseline, so subtract ascender before xform.
+		const float originX = g.x;
+		const float originY = g.y - asc;
+		bool open = false;
+		for (const auto& cmd : outline) {
+			auto pagePt = [&](float dx, float dy) {
+				// FreeType Y-up design units → page Y-down at the glyph origin.
+				return map.toPdf(xform(m, originX + dx * scale, originY - dy * scale));
+			};
+			switch (cmd.type) {
+			case GlyphPathCmd::Type::Move: {
+				const auto p = pagePt(cmd.x, cmd.y);
+				cxt->m(p.x, p.y);
+				open = true;
+				break;
+			}
+			case GlyphPathCmd::Type::Line: {
+				const auto p = pagePt(cmd.x, cmd.y);
+				cxt->l(p.x, p.y);
+				open = true;
+				break;
+			}
+			case GlyphPathCmd::Type::Cubic: {
+				const auto c1 = pagePt(cmd.x1, cmd.y1);
+				const auto c2 = pagePt(cmd.x2, cmd.y2);
+				const auto p = pagePt(cmd.x, cmd.y);
+				cxt->c(c1.x, c1.y, c2.x, c2.y, p.x, p.y);
+				open = true;
+				break;
+			}
+			case GlyphPathCmd::Type::Close:
+				if (open) {
+					cxt->h();
+				}
+				open = false;
+				break;
+			}
+		}
+		any = true;
+	}
+	if (!any) {
+		return false;
+	}
+	cxt->f();
+
+	if (text.underline || text.strikeThrough) {
+		const auto p0 = map.toPdf(xform(m, 0.f, 0.f));
+		const double size = static_cast<double>(text.fontSize) * map.k;
+		double advance = static_cast<double>(VarFont::CalcTextWidth(face, text.fontSize,
+																	text.text.c_str())) *
+						 map.k;
+		if (text.tracking != 0.f && text.text.size() > 1) {
+			advance += size * static_cast<double>(text.tracking / 1000.f) *
+					   static_cast<double>(text.text.size() - 1);
+		}
+		const double thick = std::max(0.4, size * 0.06);
+		applySlot(cxt, page, pdf, ink, true, seps);
+		cxt->w(thick);
+		cxt->J(0);
+		auto strokeAt = [&](double y) {
+			cxt->m(p0.x, y);
+			cxt->l(p0.x + advance, y);
+			cxt->S();
+		};
+		if (text.underline) {
+			strokeAt(p0.y - size * 0.12);
+		}
+		if (text.strikeThrough) {
+			strokeAt(p0.y + size * 0.28);
+		}
+	}
+	return true;
+}
+#endif
+
 void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 			  entt::entity entity, const ecs::CText& text, const glm::mat4& m, const PageMap& map,
 			  SeparationCache& seps
@@ -670,11 +774,23 @@ void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 	std::string fontPath = ref.path;
 #if RIGPDF_HAS_VARFONT
 	fontPath = resolveFontPath(ref.path);
-	(void)faces;
 #endif
 	if (fontPath.empty()) {
 		fontPath = ref.path;
 	}
+
+#if RIGPDF_HAS_VARFONT
+	// Axes / tracking / features leave the file-on-disk instance: paint the
+	// FreeType outlines so paper matches the screen morph. Selectable Tj stays
+	// for plain runs that use the default instance.
+	if (auto* face = faces.get(fontPath); face && needsOutlineEmit(face, text)) {
+		if (emitTextOutlines(cxt, page, pdf, ecs, entity, text, m, map, seps, faces, fontPath)) {
+			return;
+		}
+		spdlog::warn("[rigPdfWrite] outline emit failed for '{}'; falling back to embedded font",
+					 text.text.substr(0, 32));
+	}
+#endif
 
 	PDFUsedFont* font = pdf.GetFontForFile(fontPath);
 	if (!font) {

@@ -129,11 +129,25 @@ void PdfApp::setup() {
 	run.rgba = {0.12f, 0.12f, 0.14f, 1.f};
 	run.features = "liga";
 	run.useKerning = true;
+	run.axes.push_back({0x77676874, 700.f}); // 'wght' — outline emit
 	ecs->addComponent<rigkit::ecs::CText>(title, run);
 	rigkit::ecs::CTransform titleXf;
 	titleXf.position = {20.f, 70.f, 0.f};
 	ecs->addComponent<rigkit::ecs::CTransform>(title, titleXf);
 	rig::parentTo(*ecs, title, page);
+
+	// Plain run (default instance) still embeds a font dictionary.
+	auto label = ecs->createEntity("label");
+	rigkit::ecs::CText plain;
+	plain.text = "rigPdfWrite";
+	plain.font = fontEnt;
+	plain.fontSize = 9.f;
+	plain.rgba = {0.25f, 0.25f, 0.28f, 1.f};
+	ecs->addComponent<rigkit::ecs::CText>(label, plain);
+	rigkit::ecs::CTransform labelXf;
+	labelXf.position = {20.f, 90.f, 0.f};
+	ecs->addComponent<rigkit::ecs::CTransform>(label, labelXf);
+	rig::parentTo(*ecs, label, page);
 
 	namespace fs = std::filesystem;
 	const fs::path out = fs::path(AppPaths::getDataDir()) / "export" / "page.pdf";
@@ -161,9 +175,11 @@ void PdfApp::setup() {
 				spdlog::error("pdf --smoke-pdf: missing %PDF header");
 				std::exit(1);
 			}
-			// Shaped path emits Tf + Tj glyph runs; WriteText fallback also embeds fonts.
-			if (bytes.find("/Font") == std::string::npos && bytes.find("/Type0") == std::string::npos) {
-				spdlog::error("pdf --smoke-pdf: no font dictionary (text emit failed)");
+			// Plain runs embed a font; axis / feature runs paint FreeType outlines.
+			const bool hasFont = bytes.find("/Font") != std::string::npos ||
+								 bytes.find("/Type0") != std::string::npos;
+			if (!hasFont) {
+				spdlog::error("pdf --smoke-pdf: no font dictionary (plain text emit failed)");
 				std::exit(1);
 			}
 		}
