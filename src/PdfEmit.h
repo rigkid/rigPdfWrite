@@ -33,6 +33,8 @@ struct PdfExportOptions {
 	std::string outputCondition;
 	std::string outputProfile;
 	std::string markFontPath;
+	/// When false, page content stays uncompressed (pack smokes that scan operators).
+	bool compressStreams = true;
 };
 
 /**

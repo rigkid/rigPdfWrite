@@ -21,6 +21,11 @@
       "name": "rigColorspace",
       "url": "https://github.com/rigkid/rigColorspace.git",
       "ref": "main"
+    },
+    {
+      "name": "rigLayoutComponent",
+      "url": "https://github.com/rigkid/rigLayoutComponent.git",
+      "ref": "main"
     }
   ],
   "include_paths": [

@@ -4,9 +4,11 @@
 
 #include "CAssetRef.h"
 #include "CColor.h"
+#include "CLayout.h"
 #include "CPage.h"
 #include "CProject.h"
 #include "CText.h"
+#include "LayoutLayers.h"
 #include "core/pack/MPack.h"
 #include "core/util/AppPaths.h"
 #include "packs/rigColorspace/src/rigColorspace.h"
@@ -149,9 +151,33 @@ void PdfApp::setup() {
 	ecs->addComponent<rigkit::ecs::CTransform>(label, labelXf);
 	rig::parentTo(*ecs, label, page);
 
+	// Unique RGB fills survive as `rg` operators when streams are uncompressed.
+	constexpr const char* kVisibleInk = "0.101 0.202 0.303";
+	constexpr const char* kHiddenInk = "0.707 0.808 0.909";
+
+	auto visibleLayer = rigkit::layout::createDocumentLayer(*ecs, "Visible Smoke", 10);
+	auto visibleMark =
+		rig::makeRect(*ecs, 20.f, 110.f, 12.f, 12.f, rig::fill(0.101f, 0.202f, 0.303f),
+					  "visibleMark");
+	rig::parentTo(*ecs, visibleMark, page);
+	rigkit::layout::assignDocumentLayer(*ecs, visibleMark, visibleLayer);
+
+	auto hiddenLayer = rigkit::layout::createDocumentLayer(*ecs, "Hidden Smoke", 11);
+	ecs->getComponent<rigkit::ecs::CDocumentLayer>(hiddenLayer).visible = false;
+	auto hiddenMark =
+		rig::makeRect(*ecs, 20.f, 130.f, 12.f, 12.f, rig::fill(0.707f, 0.808f, 0.909f),
+					  "hiddenMark");
+	rig::parentTo(*ecs, hiddenMark, page);
+	rigkit::layout::assignDocumentLayer(*ecs, hiddenMark, hiddenLayer);
+
 	namespace fs = std::filesystem;
 	const fs::path out = fs::path(AppPaths::getDataDir()) / "export" / "page.pdf";
-	const bool ok = pdfPack->writeFile(out.string());
+	rigkit::pdf::PdfExportOptions opts;
+	if (m_smoke) {
+		// Byte-scan page operators; production keeps compression on.
+		opts.compressStreams = false;
+	}
+	const bool ok = pdfPack->writeFile(out.string(), opts);
 	if (!ok) {
 		spdlog::error("pdf: emit failed");
 		if (m_smoke) {
@@ -180,6 +206,21 @@ void PdfApp::setup() {
 								 bytes.find("/Type0") != std::string::npos;
 			if (!hasFont) {
 				spdlog::error("pdf --smoke-pdf: no font dictionary (plain text emit failed)");
+				std::exit(1);
+			}
+			// Hummus omits CropBox when it equals MediaBox (PDF default). ArtBox
+			// and TrimBox must be written explicitly for POD preflight.
+			if (bytes.find("/ArtBox") == std::string::npos ||
+				bytes.find("/TrimBox") == std::string::npos) {
+				spdlog::error("pdf --smoke-pdf: missing ArtBox/TrimBox");
+				std::exit(1);
+			}
+			if (bytes.find(kVisibleInk) == std::string::npos) {
+				spdlog::error("pdf --smoke-pdf: visible document-layer fill missing");
+				std::exit(1);
+			}
+			if (bytes.find(kHiddenInk) != std::string::npos) {
+				spdlog::error("pdf --smoke-pdf: hidden document-layer fill still printed");
 				std::exit(1);
 			}
 		}

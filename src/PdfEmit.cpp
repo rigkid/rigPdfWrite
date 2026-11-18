@@ -9,6 +9,7 @@
 #include "CLayer.h"
 #include "CLayout.h"
 #include "CLine.h"
+#include "LayoutLayers.h"
 #include "CPage.h"
 #include "CPath.h"
 #include "CProject.h"
@@ -121,7 +122,8 @@ bool onPage(MEcs& ecs, entt::entity entity, entt::entity page) {
 }
 
 bool hidden(MEcs& ecs, entt::entity entity) {
-	return ecs.hasComponent<ecs::CLayer>(entity) && !ecs.getComponent<ecs::CLayer>(entity).visible;
+	// Match the reader: document-layer visibility and per-item CLayer.
+	return !layout::layerVisible(ecs, entity);
 }
 
 glm::dvec2 xform(const glm::mat4& m, float x, float y) {
@@ -1157,10 +1159,14 @@ void setBoxes(PDFPage* pdfPage, const ecs::CPage& page, const PageMap& map) {
 	const double mediaW = slugL + bleedL + map.trimW + bleedR + slugR;
 	const double mediaH = slugB + bleedB + map.trimH + bleedT + slugT;
 	pdfPage->SetMediaBox(PDFRectangle(0, 0, mediaW, mediaH));
+	pdfPage->SetCropBox(PDFRectangle(0, 0, mediaW, mediaH));
 	pdfPage->SetBleedBox(PDFRectangle(slugL, slugB, slugL + bleedL + map.trimW + bleedR,
 									  slugB + bleedB + map.trimH + bleedT));
-	pdfPage->SetTrimBox(PDFRectangle(map.trimLeft, map.trimBottom, map.trimLeft + map.trimW,
-									 map.trimBottom + map.trimH));
+	const PDFRectangle trim(map.trimLeft, map.trimBottom, map.trimLeft + map.trimW,
+							map.trimBottom + map.trimH);
+	pdfPage->SetTrimBox(trim);
+	// POD / preflight: ArtBox is the artwork extent (trim), not the full media.
+	pdfPage->SetArtBox(trim);
 }
 
 void applyExportToProject(MEcs& ecs, const PdfExportOptions& opts) {
@@ -1360,7 +1366,9 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 	applyExportToProject(ecs, opts);
 
 	PDFWriter pdfWriter;
-	if (pdfWriter.StartPDF(path, ePDFVersion14) != PDFHummus::eSuccess) {
+	const PDFCreationSettings creation(opts.compressStreams, true);
+	if (pdfWriter.StartPDF(path, ePDFVersion14, LogConfiguration::DefaultLogConfiguration(),
+						   creation) != PDFHummus::eSuccess) {
 		spdlog::error("[rigPdfWrite] StartPDF failed path='{}'", path);
 		return false;
 	}
