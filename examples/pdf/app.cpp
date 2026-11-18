@@ -177,9 +177,10 @@ void PdfApp::setup() {
 		// Byte-scan page operators; production keeps compression on.
 		opts.compressStreams = false;
 	}
-	const bool ok = pdfPack->writeFile(out.string(), opts);
-	if (!ok) {
-		spdlog::error("pdf: emit failed");
+	const auto written = pdfPack->writeFile(out.string(), opts);
+	if (!written.ok) {
+		spdlog::error("pdf: emit failed ({} problem{})", written.problems.size(),
+					  written.problems.size() == 1 ? "" : "s");
 		if (m_smoke) {
 			std::exit(1);
 		}

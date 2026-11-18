@@ -1331,12 +1331,55 @@ std::vector<EmitSheet> buildSheets(const std::vector<entt::entity>& pages, bool 
 	return sheets;
 }
 
+void collectFontProblems(MEcs& ecs, const std::vector<entt::entity>& pages,
+						 std::vector<PdfWriteProblem>& out) {
+	for (auto pageEntity : pages) {
+		const int pageIndex = ecs.getComponent<ecs::CPage>(pageEntity).index;
+		for (auto entity : ecs.getAllEntities()) {
+			if (hidden(ecs, entity) || !onPage(ecs, entity, pageEntity) ||
+				!ecs.hasComponent<ecs::CText>(entity)) {
+				continue;
+			}
+			const auto& text = ecs.getComponent<ecs::CText>(entity);
+			if (text.text.empty()) {
+				continue;
+			}
+			const std::string name = ecs.entityName(entity);
+			auto push = [&](const char* code, const std::string& message) {
+				out.push_back(PdfWriteProblem{code, message, name, pageIndex});
+			};
+			if (text.font == entt::null || !ecs.hasComponent<ecs::CAssetRef>(text.font)) {
+				push("missing_font", "text has no font asset");
+				continue;
+			}
+			const auto& ref = ecs.getComponent<ecs::CAssetRef>(text.font);
+			if (ref.path.empty()) {
+				push("missing_font", "font asset has an empty path");
+				continue;
+			}
+			std::string fontPath = ref.path;
+#if RIGPDF_HAS_VARFONT
+			fontPath = resolveFontPath(ref.path);
+			if (fontPath.empty()) {
+				fontPath = ref.path;
+			}
+#endif
+			std::error_code existsEc;
+			if (!std::filesystem::exists(fontPath, existsEc)) {
+				push("missing_font", "font file not found: " + fontPath);
+			}
+		}
+	}
+}
+
 } // namespace
 
-bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts) {
+PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts) {
+	PdfWriteResult result;
 	if (path.empty()) {
 		spdlog::error("[rigPdfWrite] empty path");
-		return false;
+		result.problems.push_back({"empty_path", "empty output path", {}, -1});
+		return result;
 	}
 
 	std::vector<entt::entity> pages;
@@ -1351,11 +1394,19 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 	}
 	if (pages.empty()) {
 		spdlog::error("[rigPdfWrite] no CPage");
-		return false;
+		result.problems.push_back({"no_page", "document has no CPage", {}, -1});
+		return result;
 	}
 	std::sort(pages.begin(), pages.end(), [&](entt::entity a, entt::entity b) {
 		return ecs.getComponent<ecs::CPage>(a).index < ecs.getComponent<ecs::CPage>(b).index;
 	});
+
+	collectFontProblems(ecs, pages, result.problems);
+	if (opts.strictFonts && !result.problems.empty()) {
+		spdlog::error("[rigPdfWrite] {} font problem(s); refusing write under strictFonts",
+					  result.problems.size());
+		return result;
+	}
 
 	std::error_code ec;
 	const auto parent = std::filesystem::path(path).parent_path();
@@ -1370,7 +1421,8 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 	if (pdfWriter.StartPDF(path, ePDFVersion14, LogConfiguration::DefaultLogConfiguration(),
 						   creation) != PDFHummus::eSuccess) {
 		spdlog::error("[rigPdfWrite] StartPDF failed path='{}'", path);
-		return false;
+		result.problems.push_back({"start_failed", "StartPDF failed", {}, -1});
+		return result;
 	}
 	writeInfo(pdfWriter, ecs);
 	CatalogExtender catalogExtender;
@@ -1511,7 +1563,9 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 				spdlog::error("[rigPdfWrite] StartPageContentContext failed");
 				delete pdfPage;
 				pdfWriter.EndPDF();
-				return false;
+				result.problems.push_back(
+					{"page_context", "StartPageContentContext failed", {}, -1});
+				return result;
 			}
 			emitPageContent(cxt, pdfPage, sheet.left, leftMap);
 			emitPageContent(cxt, pdfPage, sheet.right, rightMap);
@@ -1530,12 +1584,16 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 			if (pdfWriter.EndPageContentContext(cxt) != PDFHummus::eSuccess) {
 				spdlog::error("[rigPdfWrite] EndPageContentContext failed");
 				pdfWriter.EndPDF();
-				return false;
+				result.problems.push_back(
+					{"page_context", "EndPageContentContext failed", {}, -1});
+				return result;
 			}
 			if (pdfWriter.WritePageAndRelease(pdfPage) != PDFHummus::eSuccess) {
 				spdlog::error("[rigPdfWrite] WritePageAndRelease failed");
 				pdfWriter.EndPDF();
-				return false;
+				result.problems.push_back(
+					{"write_page", "WritePageAndRelease failed", {}, -1});
+				return result;
 			}
 		} else {
 			ensureMarkSlug(combined, opts);
@@ -1547,7 +1605,9 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 				spdlog::error("[rigPdfWrite] StartPageContentContext failed");
 				delete pdfPage;
 				pdfWriter.EndPDF();
-				return false;
+				result.problems.push_back(
+					{"page_context", "StartPageContentContext failed", {}, -1});
+				return result;
 			}
 			emitPageContent(cxt, pdfPage, primary, map);
 			char label[160];
@@ -1558,23 +1618,29 @@ bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts)
 			if (pdfWriter.EndPageContentContext(cxt) != PDFHummus::eSuccess) {
 				spdlog::error("[rigPdfWrite] EndPageContentContext failed");
 				pdfWriter.EndPDF();
-				return false;
+				result.problems.push_back(
+					{"page_context", "EndPageContentContext failed", {}, -1});
+				return result;
 			}
 			if (pdfWriter.WritePageAndRelease(pdfPage) != PDFHummus::eSuccess) {
 				spdlog::error("[rigPdfWrite] WritePageAndRelease failed");
 				pdfWriter.EndPDF();
-				return false;
+				result.problems.push_back(
+					{"write_page", "WritePageAndRelease failed", {}, -1});
+				return result;
 			}
 		}
 	}
 
 	if (pdfWriter.EndPDF() != PDFHummus::eSuccess) {
 		spdlog::error("[rigPdfWrite] EndPDF failed path='{}'", path);
-		return false;
+		result.problems.push_back({"end_failed", "EndPDF failed", {}, -1});
+		return result;
 	}
 	spdlog::info("[rigPdfWrite] wrote {} ({} sheet{}{})", path, sheets.size(),
 				 sheets.size() == 1 ? "" : "s", opts.spreads ? ", spreads" : "");
-	return true;
+	result.ok = true;
+	return result;
 }
 
 } // namespace pdf

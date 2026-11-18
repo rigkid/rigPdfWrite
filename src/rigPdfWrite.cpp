@@ -21,14 +21,18 @@ void rigPdfWrite::setup() {
 	spdlog::info("[rigPdfWrite] setup (PDF emit)");
 }
 
-bool rigPdfWrite::writeFile(const std::string& path, const pdf::PdfExportOptions& opts) {
+pdf::PdfWriteResult rigPdfWrite::writeFile(const std::string& path,
+										   const pdf::PdfExportOptions& opts) {
+	pdf::PdfWriteResult result;
 	auto* engine = getEngine();
 	if (!engine) {
-		return false;
+		result.problems.push_back({"no_engine", "engine missing", {}, -1});
+		return result;
 	}
 	auto* ecs = engine->getECSManager();
 	if (!ecs) {
-		return false;
+		result.problems.push_back({"no_ecs", "ECS missing", {}, -1});
+		return result;
 	}
 	return pdf::writeFile(*ecs, path, opts);
 }

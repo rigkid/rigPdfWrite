@@ -28,9 +28,9 @@ class rigPdfWrite : public IPack {
 
 	/**
 	 * @brief Write the current ECS document to @p path.
-	 * @return false when the engine/ECS is missing or emit fails.
+	 * @return `ok` false when the engine/ECS is missing or emit fails.
 	 */
-	bool writeFile(const std::string& path, const pdf::PdfExportOptions& opts = {});
+	pdf::PdfWriteResult writeFile(const std::string& path, const pdf::PdfExportOptions& opts = {});
 };
 
 } // namespace rigkit

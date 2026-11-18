@@ -7,6 +7,7 @@
  */
 
 #include <string>
+#include <vector>
 
 namespace rigkit {
 
@@ -35,6 +36,22 @@ struct PdfExportOptions {
 	std::string markFontPath;
 	/// When false, page content stays uncompressed (pack smokes that scan operators).
 	bool compressStreams = true;
+	/// When true, missing fonts fail the write and no file is left behind.
+	bool strictFonts = false;
+};
+
+/** @brief One export defect (missing font, writer error, …). */
+struct PdfWriteProblem {
+	std::string code;
+	std::string message;
+	std::string entity;
+	int pageIndex = -1;
+};
+
+/** @brief Outcome of `writeFile` — ok plus any problems found. */
+struct PdfWriteResult {
+	bool ok = false;
+	std::vector<PdfWriteProblem> problems;
 };
 
 /**
@@ -43,9 +60,10 @@ struct PdfExportOptions {
  * page via `CRelationship`. Coordinates use the page `unit` and `originAnchor`.
  * `CAssetRef` (Kind::Image) + `CRectangle` on the same entity is drawn into the
  * frame (JPEG / PNG / TIFF via PDF-Writer).
- * @return false on empty path, missing pages, or writer failure.
+ * @return `ok` false on empty path, missing pages, writer failure, or (when
+ * `strictFonts`) missing fonts. Problems always list missing fonts when found.
  */
-bool writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts = {});
+PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOptions& opts = {});
 
 } // namespace pdf
 } // namespace rigkit
