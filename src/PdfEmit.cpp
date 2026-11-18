@@ -5,6 +5,7 @@
 #include "CColor.h"
 #include "CDrawStyle.h"
 #include "CEllipse.h"
+#include "CImageFit.h"
 #include "CLayer.h"
 #include "CLayout.h"
 #include "CLine.h"
@@ -623,14 +624,50 @@ void emitImage(PageContentContext* cxt, PDFWriter& pdf, MEcs& ecs, entt::entity 
 		spdlog::warn("[rigPdfWrite] image dimensions unknown path='{}'", path);
 		return;
 	}
-	// Local rectangle + page transform (matches Relay reader and Handle2D).
-	const auto bl = map.toPdf(xform(m, rect.x, rect.y + rect.height));
-	const auto br = map.toPdf(xform(m, rect.x + rect.width, rect.y + rect.height));
-	const auto tl = map.toPdf(xform(m, rect.x, rect.y));
-	const double destW = std::hypot(br.x - bl.x, br.y - bl.y);
-	const double destH = std::hypot(tl.x - bl.x, tl.y - bl.y);
+	ecs::CImageFit fit;
+	if (ecs.hasComponent<ecs::CImageFit>(entity)) {
+		fit = ecs.getComponent<ecs::CImageFit>(entity);
+	}
+	// 72 ppi natural size in page units (1 px = 1 PDF point via map.k).
+	const float pxPerLocal = map.k > 0.0 ? static_cast<float>(map.k) : 0.f;
+	const auto place =
+		ecs::resolveImageContent(rect.width, rect.height, static_cast<float>(dims.first),
+								 static_cast<float>(dims.second), fit, pxPerLocal);
+	if (place.width <= 0.f || place.height <= 0.f) {
+		return;
+	}
+	const float cx0 = rect.x + place.x;
+	const float cy0 = rect.y + place.y;
+	const float cx1 = cx0 + place.width;
+	const float cy1 = cy0 + place.height;
+	const auto cBl = map.toPdf(xform(m, cx0, cy1));
+	const auto cBr = map.toPdf(xform(m, cx1, cy1));
+	const auto cTl = map.toPdf(xform(m, cx0, cy0));
+	const double destW = std::hypot(cBr.x - cBl.x, cBr.y - cBl.y);
+	const double destH = std::hypot(cTl.x - cBl.x, cTl.y - cBl.y);
 	if (!(destW > 0.01 && destH > 0.01)) {
 		return;
+	}
+	const bool needsClip = place.x < place.boxX - 1e-4f || place.y < place.boxY - 1e-4f ||
+						   place.x + place.width > place.boxX + place.boxW + 1e-4f ||
+						   place.y + place.height > place.boxY + place.boxH + 1e-4f;
+	if (needsClip) {
+		const float bx0 = rect.x + place.boxX;
+		const float by0 = rect.y + place.boxY;
+		const float bx1 = bx0 + place.boxW;
+		const float by1 = by0 + place.boxH;
+		const auto bBl = map.toPdf(xform(m, bx0, by1));
+		const auto bBr = map.toPdf(xform(m, bx1, by1));
+		const auto bTr = map.toPdf(xform(m, bx1, by0));
+		const auto bTl = map.toPdf(xform(m, bx0, by0));
+		cxt->q();
+		cxt->m(bBl.x, bBl.y);
+		cxt->l(bBr.x, bBr.y);
+		cxt->l(bTr.x, bTr.y);
+		cxt->l(bTl.x, bTl.y);
+		cxt->h();
+		cxt->W();
+		cxt->n();
 	}
 	pdf.PausePageContentContext(cxt);
 	AbstractContentContext::ImageOptions opt;
@@ -639,8 +676,11 @@ void emitImage(PageContentContext* cxt, PDFWriter& pdf, MEcs& ecs, entt::entity 
 	opt.boundingBoxHeight = destH;
 	opt.fitProportional = false;
 	opt.fitPolicy = AbstractContentContext::eAlways;
-	if (cxt->DrawImage(bl.x, bl.y, path, opt) != PDFHummus::eSuccess) {
+	if (cxt->DrawImage(cBl.x, cBl.y, path, opt) != PDFHummus::eSuccess) {
 		spdlog::warn("[rigPdfWrite] DrawImage failed path='{}'", path);
+	}
+	if (needsClip) {
+		cxt->Q();
 	}
 }
 
