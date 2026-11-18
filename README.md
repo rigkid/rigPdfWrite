@@ -47,4 +47,21 @@ Writes `<exeDir>/data/export/page.pdf`. Example ships `data/fonts/RobotoFlex.ttf
 
 **Pi risk:** FetchContent pulls PDF-Writer + bundled FreeType/zlib/libpng/libjpeg. Compiles on arm64; first configure is heavy. OpenSSL is off (`PDFHUMMUS_NO_OPENSSL`). System FreeType (+ optional HarfBuzz) add another link path for shaping.
 
+## Style
+
+Format first-party `src/` and `examples/` with clang-format before commit (never `third_party/`).
+
+```bash
+./tools/format.sh
+./tools/install-hooks.sh    # once per clone - pre-commit formats staged C/C++
+```
+
+Hooks **fail** if you stage C/C++ and `clang-format` is missing. Put it on PATH:
+
+- **Windows:** install [LLVM](https://github.com/llvm/llvm-project/releases) (enable "Add LLVM to the system PATH"), or `winget install LLVM.LLVM`, then open a new shell. Confirm: `clang-format --version`.
+- **macOS:** `brew install clang-format`
+- **Linux:** `sudo apt install clang-format`
+
+From a RigKit host checkout, `tools\install-hooks.bat` / `./tools/install-hooks.sh` wires every pack repo. Full policy: [RigKit packs Style](https://github.com/rigkid/RigKit/blob/main/packs/README.md#style).
+
 [API/docs](https://rigkid.github.io/rigPdfWrite/)
