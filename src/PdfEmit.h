@@ -38,6 +38,8 @@ struct PdfExportOptions {
 	bool compressStreams = true;
 	/// When true, missing fonts fail the write and no file is left behind.
 	bool strictFonts = false;
+	/// Host-authored layer tags to omit (e.g. POD/Press: guide, proof).
+	std::vector<std::string> omitLayerTags;
 };
 
 /** @brief One export defect (missing font, writer error, …). */

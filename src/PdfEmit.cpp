@@ -9,7 +9,6 @@
 #include "CLayer.h"
 #include "CLayout.h"
 #include "CLine.h"
-#include "LayoutLayers.h"
 #include "CPage.h"
 #include "CPath.h"
 #include "CProject.h"
@@ -17,6 +16,7 @@
 #include "CRelationship.h"
 #include "CText.h"
 #include "CTransform.h"
+#include "LayoutLayers.h"
 
 #include "AbstractContentContext.h"
 #include "DictionaryContext.h"
@@ -124,6 +124,10 @@ bool onPage(MEcs& ecs, entt::entity entity, entt::entity page) {
 bool hidden(MEcs& ecs, entt::entity entity) {
 	// Match the reader: document-layer visibility and per-item CLayer.
 	return !layout::layerVisible(ecs, entity);
+}
+
+bool omittedByLayerTag(MEcs& ecs, entt::entity entity, const PdfExportOptions& opts) {
+	return layout::documentLayerHasAnyTag(ecs, entity, opts.omitLayerTags);
 }
 
 glm::dvec2 xform(const glm::mat4& m, float x, float y) {
@@ -566,7 +570,8 @@ struct FaceCache {
 			spdlog::warn("[rigPdfWrite] LoadFace failed for '{}': {}", path, err);
 			return nullptr;
 		}
-		spdlog::info("[rigPdfWrite] face '{}' kerning={}", path, VarFont::GetKerningEngineLabel(face));
+		spdlog::info("[rigPdfWrite] face '{}' kerning={}", path,
+					 VarFont::GetKerningEngineLabel(face));
 		faces[path] = face;
 		return face;
 	}
@@ -763,9 +768,9 @@ bool emitTextOutlines(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, ME
 	if (text.underline || text.strikeThrough) {
 		const auto p0 = map.toPdf(xform(m, 0.f, 0.f));
 		const double size = static_cast<double>(text.fontSize) * map.k;
-		double advance = static_cast<double>(VarFont::CalcTextWidth(face, text.fontSize,
-																	text.text.c_str())) *
-						 map.k;
+		double advance =
+			static_cast<double>(VarFont::CalcTextWidth(face, text.fontSize, text.text.c_str())) *
+			map.k;
 		if (text.tracking != 0.f && text.text.size() > 1) {
 			advance += size * static_cast<double>(text.tracking / 1000.f) *
 					   static_cast<double>(text.text.size() - 1);
@@ -802,8 +807,8 @@ void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 		return;
 	}
 	if (text.font == entt::null || !ecs.hasComponent<ecs::CAssetRef>(text.font)) {
-		spdlog::warn("[rigPdfWrite] text '{}' ({}) has no font asset - skipped", text.text.substr(0, 32),
-					 ecs.entityName(entity));
+		spdlog::warn("[rigPdfWrite] text '{}' ({}) has no font asset - skipped",
+					 text.text.substr(0, 32), ecs.entityName(entity));
 		return;
 	}
 	const auto& ref = ecs.getComponent<ecs::CAssetRef>(text.font);
@@ -1332,12 +1337,12 @@ std::vector<EmitSheet> buildSheets(const std::vector<entt::entity>& pages, bool 
 }
 
 void collectFontProblems(MEcs& ecs, const std::vector<entt::entity>& pages,
-						 std::vector<PdfWriteProblem>& out) {
+						 const PdfExportOptions& opts, std::vector<PdfWriteProblem>& out) {
 	for (auto pageEntity : pages) {
 		const int pageIndex = ecs.getComponent<ecs::CPage>(pageEntity).index;
 		for (auto entity : ecs.getAllEntities()) {
-			if (hidden(ecs, entity) || !onPage(ecs, entity, pageEntity) ||
-				!ecs.hasComponent<ecs::CText>(entity)) {
+			if (hidden(ecs, entity) || omittedByLayerTag(ecs, entity, opts) ||
+				!onPage(ecs, entity, pageEntity) || !ecs.hasComponent<ecs::CText>(entity)) {
 				continue;
 			}
 			const auto& text = ecs.getComponent<ecs::CText>(entity);
@@ -1401,7 +1406,7 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 		return ecs.getComponent<ecs::CPage>(a).index < ecs.getComponent<ecs::CPage>(b).index;
 	});
 
-	collectFontProblems(ecs, pages, result.problems);
+	collectFontProblems(ecs, pages, opts, result.problems);
 	if (opts.strictFonts && !result.problems.empty()) {
 		spdlog::error("[rigPdfWrite] {} font problem(s); refusing write under strictFonts",
 					  result.problems.size());
@@ -1451,8 +1456,10 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 		if (da != db) {
 			return da < db;
 		}
-		const int oa = ecs.hasComponent<ecs::CLayer>(a) ? ecs.getComponent<ecs::CLayer>(a).order : 0;
-		const int ob = ecs.hasComponent<ecs::CLayer>(b) ? ecs.getComponent<ecs::CLayer>(b).order : 0;
+		const int oa =
+			ecs.hasComponent<ecs::CLayer>(a) ? ecs.getComponent<ecs::CLayer>(a).order : 0;
+		const int ob =
+			ecs.hasComponent<ecs::CLayer>(b) ? ecs.getComponent<ecs::CLayer>(b).order : 0;
 		if (oa != ob) {
 			return oa < ob;
 		}
@@ -1476,7 +1483,8 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 			return;
 		}
 		for (auto entity : all) {
-			if (entity == pageEntity || hidden(ecs, entity) || !onPage(ecs, entity, pageEntity)) {
+			if (entity == pageEntity || hidden(ecs, entity) ||
+				omittedByLayerTag(ecs, entity, opts) || !onPage(ecs, entity, pageEntity)) {
 				continue;
 			}
 			const bool isText = ecs.hasComponent<ecs::CText>(entity);
@@ -1584,15 +1592,13 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 			if (pdfWriter.EndPageContentContext(cxt) != PDFHummus::eSuccess) {
 				spdlog::error("[rigPdfWrite] EndPageContentContext failed");
 				pdfWriter.EndPDF();
-				result.problems.push_back(
-					{"page_context", "EndPageContentContext failed", {}, -1});
+				result.problems.push_back({"page_context", "EndPageContentContext failed", {}, -1});
 				return result;
 			}
 			if (pdfWriter.WritePageAndRelease(pdfPage) != PDFHummus::eSuccess) {
 				spdlog::error("[rigPdfWrite] WritePageAndRelease failed");
 				pdfWriter.EndPDF();
-				result.problems.push_back(
-					{"write_page", "WritePageAndRelease failed", {}, -1});
+				result.problems.push_back({"write_page", "WritePageAndRelease failed", {}, -1});
 				return result;
 			}
 		} else {
@@ -1618,15 +1624,13 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 			if (pdfWriter.EndPageContentContext(cxt) != PDFHummus::eSuccess) {
 				spdlog::error("[rigPdfWrite] EndPageContentContext failed");
 				pdfWriter.EndPDF();
-				result.problems.push_back(
-					{"page_context", "EndPageContentContext failed", {}, -1});
+				result.problems.push_back({"page_context", "EndPageContentContext failed", {}, -1});
 				return result;
 			}
 			if (pdfWriter.WritePageAndRelease(pdfPage) != PDFHummus::eSuccess) {
 				spdlog::error("[rigPdfWrite] WritePageAndRelease failed");
 				pdfWriter.EndPDF();
-				result.problems.push_back(
-					{"write_page", "WritePageAndRelease failed", {}, -1});
+				result.problems.push_back({"write_page", "WritePageAndRelease failed", {}, -1});
 				return result;
 			}
 		}

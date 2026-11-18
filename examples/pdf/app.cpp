@@ -2,6 +2,12 @@
 
 #include "rigPdfWrite.h"
 
+#include "core/pack/MPack.h"
+#include "core/util/AppPaths.h"
+#include "packs/rigColorspace/src/rigColorspace.h"
+#include "packs/rigComponent/src/rigComponent.h"
+#include "packs/rigProject/src/rigProject.h"
+#include "packs/rigSystems/src/rigSystems.h"
 #include "CAssetRef.h"
 #include "CColor.h"
 #include "CLayout.h"
@@ -9,18 +15,12 @@
 #include "CProject.h"
 #include "CText.h"
 #include "LayoutLayers.h"
-#include "core/pack/MPack.h"
-#include "core/util/AppPaths.h"
-#include "packs/rigColorspace/src/rigColorspace.h"
-#include "packs/rigComponent/src/rigComponent.h"
-#include "packs/rigProject/src/rigProject.h"
-#include "packs/rigSystems/src/rigSystems.h"
 #include "rig/create.h"
 
+#include <GLFW/glfw3.h>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <GLFW/glfw3.h>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -92,8 +92,8 @@ void PdfApp::setup() {
 	sheet.bleedLeft = 3.f;
 	ecs->addComponent<rigkit::ecs::CPage>(page, sheet);
 
-	auto paper = rig::makeRect(*ecs, 0.f, 0.f, 210.f, 297.f, rig::fill(0.96f, 0.95f, 0.92f),
-							   "paper");
+	auto paper =
+		rig::makeRect(*ecs, 0.f, 0.f, 210.f, 297.f, rig::fill(0.96f, 0.95f, 0.92f), "paper");
 	rig::parentTo(*ecs, paper, page);
 
 	auto coverInk = ecs->createEntity("coverInk");
@@ -154,21 +154,27 @@ void PdfApp::setup() {
 	// Unique RGB fills survive as `rg` operators when streams are uncompressed.
 	constexpr const char* kVisibleInk = "0.101 0.202 0.303";
 	constexpr const char* kHiddenInk = "0.707 0.808 0.909";
+	constexpr const char* kGuideInk = "0.111 0.222 0.333";
 
 	auto visibleLayer = rigkit::layout::createDocumentLayer(*ecs, "Visible Smoke", 10);
-	auto visibleMark =
-		rig::makeRect(*ecs, 20.f, 110.f, 12.f, 12.f, rig::fill(0.101f, 0.202f, 0.303f),
-					  "visibleMark");
+	auto visibleMark = rig::makeRect(*ecs, 20.f, 110.f, 12.f, 12.f,
+									 rig::fill(0.101f, 0.202f, 0.303f), "visibleMark");
 	rig::parentTo(*ecs, visibleMark, page);
 	rigkit::layout::assignDocumentLayer(*ecs, visibleMark, visibleLayer);
 
 	auto hiddenLayer = rigkit::layout::createDocumentLayer(*ecs, "Hidden Smoke", 11);
 	ecs->getComponent<rigkit::ecs::CDocumentLayer>(hiddenLayer).visible = false;
-	auto hiddenMark =
-		rig::makeRect(*ecs, 20.f, 130.f, 12.f, 12.f, rig::fill(0.707f, 0.808f, 0.909f),
-					  "hiddenMark");
+	auto hiddenMark = rig::makeRect(*ecs, 20.f, 130.f, 12.f, 12.f,
+									rig::fill(0.707f, 0.808f, 0.909f), "hiddenMark");
 	rig::parentTo(*ecs, hiddenMark, page);
 	rigkit::layout::assignDocumentLayer(*ecs, hiddenMark, hiddenLayer);
+
+	auto guideLayer = rigkit::layout::createDocumentLayer(*ecs, "Guide Smoke", 12);
+	rigkit::layout::tagEntity(*ecs, guideLayer, "guide");
+	auto guideMark = rig::makeRect(*ecs, 20.f, 150.f, 12.f, 12.f, rig::fill(0.111f, 0.222f, 0.333f),
+								   "guideMark");
+	rig::parentTo(*ecs, guideMark, page);
+	rigkit::layout::assignDocumentLayer(*ecs, guideMark, guideLayer);
 
 	namespace fs = std::filesystem;
 	const fs::path out = fs::path(AppPaths::getDataDir()) / "export" / "page.pdf";
@@ -176,6 +182,7 @@ void PdfApp::setup() {
 	if (m_smoke) {
 		// Byte-scan page operators; production keeps compression on.
 		opts.compressStreams = false;
+		opts.omitLayerTags = {"guide", "proof"};
 	}
 	const auto written = pdfPack->writeFile(out.string(), opts);
 	if (!written.ok) {
@@ -222,6 +229,10 @@ void PdfApp::setup() {
 			}
 			if (bytes.find(kHiddenInk) != std::string::npos) {
 				spdlog::error("pdf --smoke-pdf: hidden document-layer fill still printed");
+				std::exit(1);
+			}
+			if (bytes.find(kGuideInk) != std::string::npos) {
+				spdlog::error("pdf --smoke-pdf: guide-tagged layer fill still printed");
 				std::exit(1);
 			}
 		}
