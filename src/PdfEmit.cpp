@@ -122,6 +122,142 @@ bool onPage(MEcs& ecs, entt::entity entity, entt::entity page) {
 	return false;
 }
 
+bool documentFacingOn(MEcs& ecs) {
+	for (auto e : ecs.view<ecs::CLayoutFacing>()) {
+		return ecs.getComponent<ecs::CLayoutFacing>(e).enabled;
+	}
+	return false;
+}
+
+std::vector<entt::entity> documentPagesSorted(MEcs& ecs) {
+	std::vector<entt::entity> pages;
+	for (auto e : ecs.view<ecs::CPage>()) {
+		if (ecs.getComponent<ecs::CPage>(e).index < 0) {
+			continue;
+		}
+		pages.push_back(e);
+	}
+	std::sort(pages.begin(), pages.end(), [&](entt::entity a, entt::entity b) {
+		return ecs.getComponent<ecs::CPage>(a).index < ecs.getComponent<ecs::CPage>(b).index;
+	});
+	return pages;
+}
+
+/** Default recto-first spread containing @p page (pairs; length may be 1+). */
+std::vector<entt::entity> spreadPagesForEmit(MEcs& ecs, entt::entity page) {
+	std::vector<entt::entity> out;
+	if (page == entt::null || !ecs.hasComponent<ecs::CPage>(page) || !documentFacingOn(ecs)) {
+		if (page != entt::null) {
+			out.push_back(page);
+		}
+		return out;
+	}
+	auto pages = documentPagesSorted(ecs);
+	int idx = -1;
+	for (int i = 0; i < static_cast<int>(pages.size()); ++i) {
+		if (pages[static_cast<size_t>(i)] == page) {
+			idx = i;
+			break;
+		}
+	}
+	if (idx < 0) {
+		out.push_back(page);
+		return out;
+	}
+	if (idx == 0) {
+		out.push_back(pages[0]);
+		return out;
+	}
+	const int left = idx - ((idx - 1) & 1);
+	out.push_back(pages[static_cast<size_t>(left)]);
+	if (left + 1 < static_cast<int>(pages.size())) {
+		out.push_back(pages[static_cast<size_t>(left + 1)]);
+	}
+	return out;
+}
+
+float spreadOffsetX(MEcs& ecs, const std::vector<entt::entity>& spread, entt::entity page) {
+	float x = 0.f;
+	for (auto e : spread) {
+		if (e == page) {
+			return x;
+		}
+		if (e != entt::null && ecs.hasComponent<ecs::CPage>(e)) {
+			x += ecs.getComponent<ecs::CPage>(e).width;
+		}
+	}
+	return 0.f;
+}
+
+bool itemPageFootprint(MEcs& ecs, entt::entity e, float& x, float& y, float& w, float& h) {
+	if (!ecs.hasComponent<ecs::CRectangle>(e)) {
+		return false;
+	}
+	const auto& rect = ecs.getComponent<ecs::CRectangle>(e);
+	w = rect.width;
+	h = rect.height;
+	x = rect.x;
+	y = rect.y;
+	if (ecs.hasComponent<ecs::CTransform>(e)) {
+		const auto& xf = ecs.getComponent<ecs::CTransform>(e);
+		if (rect.x == 0.f && rect.y == 0.f) {
+			x = xf.position.x;
+			y = xf.position.y;
+		} else {
+			x = xf.position.x + rect.x;
+			y = xf.position.y + rect.y;
+		}
+	}
+	return w > 0.f && h > 0.f;
+}
+
+/** True when @p item on @p parent intersects @p target trim+bleed in spread space. */
+bool footprintCrossesPage(MEcs& ecs, entt::entity item, entt::entity parent,
+						  entt::entity target, const std::vector<entt::entity>& spread) {
+	if (parent == target || !ecs.hasComponent<ecs::CPage>(target)) {
+		return false;
+	}
+	float ix = 0.f, iy = 0.f, iw = 0.f, ih = 0.f;
+	if (!itemPageFootprint(ecs, item, ix, iy, iw, ih)) {
+		return false;
+	}
+	const auto& sheet = ecs.getComponent<ecs::CPage>(target);
+	const float shift = spreadOffsetX(ecs, spread, target) - spreadOffsetX(ecs, spread, parent);
+	const float a0 = shift - sheet.bleedLeft;
+	const float a1 = shift + sheet.width + sheet.bleedRight;
+	const float b0 = -sheet.bleedTop;
+	const float b1 = sheet.height + sheet.bleedBottom;
+	return ix < a1 && ix + iw > a0 && iy < b1 && iy + ih > b0;
+}
+
+glm::mat4 shiftPageMatrix(float dx) {
+	glm::mat4 m(1.f);
+	m[3][0] = -dx;
+	return m;
+}
+
+void clipToPageBleed(PageContentContext* cxt, const PageMap& map, const ecs::CPage& page) {
+	if (!cxt) {
+		return;
+	}
+	const double bleedL = static_cast<double>(page.bleedLeft) * map.k;
+	const double bleedR = static_cast<double>(page.bleedRight) * map.k;
+	const double bleedB = static_cast<double>(page.bleedBottom) * map.k;
+	const double bleedT = static_cast<double>(page.bleedTop) * map.k;
+	const double x0 = map.trimLeft - bleedL;
+	const double y0 = map.trimBottom - bleedB;
+	const double x1 = map.trimLeft + map.trimW + bleedR;
+	const double y1 = map.trimBottom + map.trimH + bleedT;
+	cxt->q();
+	cxt->m(x0, y0);
+	cxt->l(x1, y0);
+	cxt->l(x1, y1);
+	cxt->l(x0, y1);
+	cxt->h();
+	cxt->W();
+	cxt->n();
+}
+
 bool hidden(MEcs& ecs, entt::entity entity) {
 	// Match the reader: document-layer visibility and per-item CLayer.
 	return !layout::layerVisible(ecs, entity);
@@ -1336,9 +1472,26 @@ void collectFontProblems(MEcs& ecs, const std::vector<entt::entity>& pages,
 						 const PdfExportOptions& opts, std::vector<PdfWriteProblem>& out) {
 	for (auto pageEntity : pages) {
 		const int pageIndex = ecs.getComponent<ecs::CPage>(pageEntity).index;
+		const auto spread = spreadPagesForEmit(ecs, pageEntity);
 		for (auto entity : ecs.getAllEntities()) {
 			if (hidden(ecs, entity) || omittedByLayerTag(ecs, entity, opts) ||
-				!onPage(ecs, entity, pageEntity) || !ecs.hasComponent<ecs::CText>(entity)) {
+				!ecs.hasComponent<ecs::CText>(entity)) {
+				continue;
+			}
+			bool onThis = onPage(ecs, entity, pageEntity);
+			if (!onThis) {
+				for (auto neighbour : spread) {
+					if (neighbour == pageEntity) {
+						continue;
+					}
+					if (onPage(ecs, entity, neighbour) &&
+						footprintCrossesPage(ecs, entity, neighbour, pageEntity, spread)) {
+						onThis = true;
+						break;
+					}
+				}
+			}
+			if (!onThis) {
 				continue;
 			}
 			const auto& text = ecs.getComponent<ecs::CText>(entity);
@@ -1473,8 +1626,45 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 		return std::string("in");
 	};
 
+	auto emitOneItem = [&](PageContentContext* cxt, PDFPage* pdfPage, entt::entity entity,
+						   entt::entity parentPage, const glm::mat4& m, const PageMap& map) {
+		const bool isText = ecs.hasComponent<ecs::CText>(entity);
+		const ResolvedStyle style = resolveStyle(ecs, entity);
+		const bool hasPaint = style.fill.on || style.stroke.on;
+
+		if (ecs.hasComponent<ecs::CPath>(entity) && hasPaint) {
+			emitPath(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CPath>(entity), m, map, &style,
+					 separations, overprints);
+		}
+		if (ecs.hasComponent<ecs::CRectangle>(entity) && hasPaint) {
+			emitRect(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CRectangle>(entity), m, map,
+					 style, separations, overprints);
+		}
+		if (ecs.hasComponent<ecs::CEllipse>(entity) && hasPaint) {
+			emitEllipse(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CEllipse>(entity), m, map,
+						style, separations, overprints);
+		}
+		if (ecs.hasComponent<ecs::CLine>(entity) && hasPaint) {
+			emitLine(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CLine>(entity), m, map, style,
+					 separations, overprints);
+		}
+		if (!isText && isImageFrame(ecs, entity)) {
+			emitImage(cxt, pdfWriter, ecs, entity, m, map);
+		}
+		if (isText) {
+			emitText(pdfWriter, cxt, pdfPage, ecs, entity, ecs.getComponent<ecs::CText>(entity), m,
+					 map, separations
+#if RIGPDF_HAS_VARFONT
+					 ,
+					 faces
+#endif
+			);
+		}
+		(void)parentPage;
+	};
+
 	auto emitPageContent = [&](PageContentContext* cxt, PDFPage* pdfPage, entt::entity pageEntity,
-							   const PageMap& map) {
+							   const PageMap& map, bool spanningNeighbours) {
 		if (pageEntity == entt::null) {
 			return;
 		}
@@ -1483,39 +1673,43 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 				omittedByLayerTag(ecs, entity, opts) || !onPage(ecs, entity, pageEntity)) {
 				continue;
 			}
-			const bool isText = ecs.hasComponent<ecs::CText>(entity);
-			const glm::mat4 m = pageLocalMatrix(ecs, entity, pageEntity);
-			const ResolvedStyle style = resolveStyle(ecs, entity);
-			const bool hasPaint = style.fill.on || style.stroke.on;
-
-			if (ecs.hasComponent<ecs::CPath>(entity) && hasPaint) {
-				emitPath(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CPath>(entity), m, map,
-						 &style, separations, overprints);
+			emitOneItem(cxt, pdfPage, entity, pageEntity,
+						pageLocalMatrix(ecs, entity, pageEntity), map);
+		}
+		// Per-page POD sheets: also paint geometry from other leaves of the same
+		// spread whose footprint crosses this trim+bleed (RigWorks facing rule).
+		if (!spanningNeighbours || !ecs.hasComponent<ecs::CPage>(pageEntity)) {
+			return;
+		}
+		const auto spread = spreadPagesForEmit(ecs, pageEntity);
+		if (spread.size() < 2) {
+			return;
+		}
+		const auto& sheet = ecs.getComponent<ecs::CPage>(pageEntity);
+		bool clipped = false;
+		for (auto neighbour : spread) {
+			if (neighbour == pageEntity || neighbour == entt::null) {
+				continue;
 			}
-			if (ecs.hasComponent<ecs::CRectangle>(entity) && hasPaint) {
-				emitRect(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CRectangle>(entity), m, map,
-						 style, separations, overprints);
+			const float shift =
+				spreadOffsetX(ecs, spread, pageEntity) - spreadOffsetX(ecs, spread, neighbour);
+			for (auto entity : all) {
+				if (entity == neighbour || hidden(ecs, entity) ||
+					omittedByLayerTag(ecs, entity, opts) || !onPage(ecs, entity, neighbour) ||
+					!footprintCrossesPage(ecs, entity, neighbour, pageEntity, spread)) {
+					continue;
+				}
+				if (!clipped) {
+					clipToPageBleed(cxt, map, sheet);
+					clipped = true;
+				}
+				const glm::mat4 m =
+					shiftPageMatrix(shift) * pageLocalMatrix(ecs, entity, neighbour);
+				emitOneItem(cxt, pdfPage, entity, neighbour, m, map);
 			}
-			if (ecs.hasComponent<ecs::CEllipse>(entity) && hasPaint) {
-				emitEllipse(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CEllipse>(entity), m,
-							map, style, separations, overprints);
-			}
-			if (ecs.hasComponent<ecs::CLine>(entity) && hasPaint) {
-				emitLine(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CLine>(entity), m, map,
-						 style, separations, overprints);
-			}
-			if (!isText && isImageFrame(ecs, entity)) {
-				emitImage(cxt, pdfWriter, ecs, entity, m, map);
-			}
-			if (isText) {
-				emitText(pdfWriter, cxt, pdfPage, ecs, entity, ecs.getComponent<ecs::CText>(entity),
-						 m, map, separations
-#if RIGPDF_HAS_VARFONT
-						 ,
-						 faces
-#endif
-				);
-			}
+		}
+		if (clipped) {
+			cxt->Q();
 		}
 	};
 
@@ -1571,8 +1765,8 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 					{"page_context", "StartPageContentContext failed", {}, -1});
 				return result;
 			}
-			emitPageContent(cxt, pdfPage, sheet.left, leftMap);
-			emitPageContent(cxt, pdfPage, sheet.right, rightMap);
+			emitPageContent(cxt, pdfPage, sheet.left, leftMap, false);
+			emitPageContent(cxt, pdfPage, sheet.right, rightMap, false);
 			if (opts.cropMarks) {
 				const double spineX = map.trimLeft + leftMap.trimW;
 				markStroke(cxt, spineX, map.trimBottom - 8.0, spineX, map.trimBottom, 0.2);
@@ -1611,7 +1805,7 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 					{"page_context", "StartPageContentContext failed", {}, -1});
 				return result;
 			}
-			emitPageContent(cxt, pdfPage, primary, map);
+			emitPageContent(cxt, pdfPage, primary, map, true);
 			char label[160];
 			std::snprintf(label, sizeof(label), "%s  %s",
 						  std::filesystem::path(path).filename().string().c_str(),

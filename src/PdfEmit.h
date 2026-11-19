@@ -17,8 +17,10 @@ namespace pdf {
 
 /**
  * @brief Print / PDF/X options for one export.
- * @details Empty `pdfX` leaves the project envelope unchanged. Spreads pair
- * verso|recto after a lone first recto (InDesign-style). Marks live in slug;
+ * @details Empty `pdfX` leaves the project envelope unchanged. `spreads` pairs
+ * verso|recto after a lone first recto for a printer spread sheet. Per-page
+ * (POD) emit also paints spanning items from other leaves of the same facing
+ * spread onto each sheet, clipped to that page's bleed. Marks live in slug;
  * slug is expanded when marks are on and the page has no room.
  */
 struct PdfExportOptions {
