@@ -17,6 +17,7 @@
 #include "CText.h"
 #include "CTransform.h"
 #include "LayoutLayers.h"
+#include "Rigz.h"
 
 #include "AbstractContentContext.h"
 #include "DictionaryContext.h"
@@ -579,30 +580,25 @@ struct FaceCache {
 
 #endif
 
+std::string documentPacketRoot(MEcs& ecs) {
+	for (auto entity : ecs.view<ecs::CProject>()) {
+		const auto& project = ecs.getComponent<ecs::CProject>(entity);
+		if (!project.path.empty()) {
+			return std::filesystem::path(project.path).parent_path().string();
+		}
+	}
+	return {};
+}
+
 std::string resolveImagePath(MEcs& ecs, const std::string& path) {
 	if (path.empty()) {
 		return {};
 	}
-	namespace fs = std::filesystem;
-	std::error_code ec;
-	const fs::path p(path);
-	if (p.is_absolute() && fs::exists(p, ec)) {
-		return p.string();
+	std::vector<std::string> roots;
+	if (const auto root = documentPacketRoot(ecs); !root.empty()) {
+		roots.push_back(root);
 	}
-	if (fs::exists(p, ec)) {
-		return fs::absolute(p).string();
-	}
-	for (auto entity : ecs.view<ecs::CProject>()) {
-		const auto& project = ecs.getComponent<ecs::CProject>(entity);
-		if (project.path.empty()) {
-			continue;
-		}
-		const fs::path rel = fs::path(project.path).parent_path() / path;
-		if (fs::exists(rel, ec)) {
-			return rel.string();
-		}
-	}
-	return path;
+	return project::resolvePacketAssetPath(roots, path);
 }
 
 bool isImageFrame(MEcs& ecs, entt::entity entity) {
@@ -820,7 +816,7 @@ void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 
 	std::string fontPath = ref.path;
 #if RIGPDF_HAS_VARFONT
-	fontPath = resolveFontPath(ref.path);
+	fontPath = resolveFontPath(ref.path, documentPacketRoot(ecs));
 #endif
 	if (fontPath.empty()) {
 		fontPath = ref.path;
@@ -1364,7 +1360,7 @@ void collectFontProblems(MEcs& ecs, const std::vector<entt::entity>& pages,
 			}
 			std::string fontPath = ref.path;
 #if RIGPDF_HAS_VARFONT
-			fontPath = resolveFontPath(ref.path);
+			fontPath = resolveFontPath(ref.path, documentPacketRoot(ecs));
 			if (fontPath.empty()) {
 				fontPath = ref.path;
 			}

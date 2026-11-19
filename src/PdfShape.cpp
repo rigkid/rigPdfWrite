@@ -113,7 +113,8 @@ void syncFaceFromText(VarFont::Face* face, const ecs::CText& text) {
 	VarFont::ApplyAxes(face, false);
 }
 
-std::string resolveFontPath(const std::string& fontPath) {
+std::string resolveFontPath(const std::string& fontPath, const std::string& packetRoot) {
+	// Same search order as layout::resolveFontFilePath (packet + host fonts).
 	if (fontPath.empty()) {
 		return {};
 	}
@@ -121,6 +122,16 @@ std::string resolveFontPath(const std::string& fontPath) {
 	fs::path p(fontPath);
 	if (p.is_absolute() || fs::exists(p)) {
 		return p.string();
+	}
+	if (!packetRoot.empty()) {
+		const fs::path underPacket = fs::path(packetRoot) / p;
+		if (fs::exists(underPacket)) {
+			return underPacket.string();
+		}
+		const fs::path underData = fs::path(packetRoot) / "data" / p;
+		if (fs::exists(underData)) {
+			return underData.string();
+		}
 	}
 	const fs::path underFonts = fs::path(AppPaths::getFontsDir()) / fontPath;
 	if (fs::exists(underFonts)) {

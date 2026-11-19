@@ -30,9 +30,10 @@ namespace pdf {
 void syncFaceFromText(VarFont::Face* face, const ecs::CText& text);
 
 /**
- * @brief Resolve a font path the same way as rigVarFont (`data/fonts/` + `.ttf`).
+ * @brief Resolve a font path (packet root, then host `data/fonts/` + `.ttf`).
+ * @details Matches `layout::resolveFontFilePath` search order.
  */
-std::string resolveFontPath(const std::string& fontPath);
+std::string resolveFontPath(const std::string& fontPath, const std::string& packetRoot = {});
 
 /**
  * @brief Shape UTF-8 with ImVarFont `LayoutGlyphs` (HB when available).
