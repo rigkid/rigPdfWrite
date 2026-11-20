@@ -26,6 +26,7 @@
 #include "DictionaryContext.h"
 #include "DocumentContextExtenderAdapter.h"
 #include "InfoDictionary.h"
+#include "JPEGImageHandler.h"
 #include "ObjectsContext.h"
 #include "PDFPage.h"
 #include "PDFRectangle.h"
@@ -338,15 +339,144 @@ bool wantsPdfX4(const PdfExportOptions& opts) {
 	return opts.pdfX.find("X-4") != std::string::npos;
 }
 
-// Set for the duration of writeFile when exporting PDF/X-1a.
+// Colour policy for the duration of writeFile (PDF/X-1a / X-4).
 thread_local bool gForceDeviceCmyk = false;
+thread_local bool gTagUntaggedRgb = false;
 thread_local bool gRefuseVectorTransparency = false;
 thread_local std::string gSrcIccPath;
 thread_local std::string gDstIccPath;
 thread_local color::RenderingIntent gIntent = color::RenderingIntent::RelativeColorimetric;
+thread_local ObjectIDType gPolicyRgbIccObject = 0;
+
+ObjectIDType writeIccProfile(PDFWriter& pdf, const std::string& path, int channels);
 
 glm::vec4 convertRgbSlotToCmyk(float r, float g, float b) {
 	return color::rgbToCmykIcc(glm::vec3(r, g, b), gSrcIccPath, gDstIccPath, gIntent);
+}
+
+ObjectIDType ensurePolicyRgbIcc(PDFWriter& pdf) {
+	if (gPolicyRgbIccObject != 0) {
+		return gPolicyRgbIccObject;
+	}
+	if (gSrcIccPath.empty()) {
+		return 0;
+	}
+	gPolicyRgbIccObject = writeIccProfile(pdf, gSrcIccPath, 3);
+	return gPolicyRgbIccObject;
+}
+
+bool extensionIsJpeg(const std::string& path) {
+	std::string lower = std::filesystem::path(path).extension().string();
+	std::transform(lower.begin(), lower.end(), lower.begin(),
+				   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	return lower == ".jpg" || lower == ".jpeg" || lower == ".jpe";
+}
+
+bool jpegIsDeviceCmyk(PDFWriter& pdf, const std::string& path) {
+	if (!extensionIsJpeg(path)) {
+		return false;
+	}
+	const auto info = pdf.GetDocumentContext().GetJPEGImageHandler().RetrieveImageInformation(path);
+	return info.first && info.second.ColorComponentsCount == 4;
+}
+
+void rgbaToRgb8(const rig::pixel::Raster& raster, std::vector<std::uint8_t>& rgb,
+				std::vector<std::uint8_t>& alpha, bool* hasTranslucent) {
+	const size_t n = static_cast<size_t>(raster.width) * static_cast<size_t>(raster.height);
+	rgb.resize(n * 3);
+	alpha.clear();
+	bool translucent = false;
+	for (size_t i = 0; i < n; ++i) {
+		const unsigned char* p = raster.rgba.data() + i * 4;
+		rgb[i * 3 + 0] = p[0];
+		rgb[i * 3 + 1] = p[1];
+		rgb[i * 3 + 2] = p[2];
+		if (p[3] < 255) {
+			translucent = true;
+		}
+	}
+	if (translucent) {
+		alpha.resize(n);
+		for (size_t i = 0; i < n; ++i) {
+			alpha[i] = raster.rgba[i * 4 + 3];
+		}
+	}
+	if (hasTranslucent) {
+		*hasTranslucent = translucent;
+	}
+}
+
+bool rgb8ToCmyk8Print(const std::vector<std::uint8_t>& rgb, std::vector<std::uint8_t>& cmyk) {
+	const size_t pixels = rgb.size() / 3;
+	if (pixels == 0) {
+		return false;
+	}
+	cmyk.resize(pixels * 4);
+	if (color::convertRgb8ToCmyk8(rgb.data(), pixels, cmyk.data(), gSrcIccPath, gDstIccPath,
+								  gIntent)) {
+		return true;
+	}
+	for (size_t i = 0; i < pixels; ++i) {
+		const glm::vec4 c =
+			color::rgbToCmyk({rgb[i * 3] / 255.f, rgb[i * 3 + 1] / 255.f, rgb[i * 3 + 2] / 255.f});
+		cmyk[i * 4 + 0] = static_cast<std::uint8_t>(std::lround(c.x * 255.f));
+		cmyk[i * 4 + 1] = static_cast<std::uint8_t>(std::lround(c.y * 255.f));
+		cmyk[i * 4 + 2] = static_cast<std::uint8_t>(std::lround(c.z * 255.f));
+		cmyk[i * 4 + 3] = static_cast<std::uint8_t>(std::lround(c.w * 255.f));
+	}
+	return true;
+}
+
+ObjectIDType writeRawImageXObject(PDFWriter& pdf, int width, int height, int components,
+								  const std::uint8_t* samples, size_t sampleBytes,
+								  ObjectIDType colorSpaceObject, bool deviceCmyk, bool deviceGray,
+								  ObjectIDType softMask) {
+	ObjectsContext& oc = pdf.GetObjectsContext();
+	const ObjectIDType id = oc.StartNewIndirectObject();
+	DictionaryContext* dict = oc.StartDictionary();
+	dict->WriteKey("Type");
+	dict->WriteNameValue("XObject");
+	dict->WriteKey("Subtype");
+	dict->WriteNameValue("Image");
+	dict->WriteKey("Width");
+	dict->WriteIntegerValue(width);
+	dict->WriteKey("Height");
+	dict->WriteIntegerValue(height);
+	dict->WriteKey("BitsPerComponent");
+	dict->WriteIntegerValue(8);
+	dict->WriteKey("ColorSpace");
+	if (colorSpaceObject != 0) {
+		oc.StartArray();
+		oc.WriteName("ICCBased");
+		oc.WriteNewIndirectObjectReference(colorSpaceObject);
+		oc.EndArray();
+	} else if (deviceCmyk) {
+		dict->WriteNameValue("DeviceCMYK");
+	} else if (deviceGray) {
+		dict->WriteNameValue("DeviceGray");
+	} else {
+		dict->WriteNameValue("DeviceRGB");
+	}
+	if (softMask != 0) {
+		dict->WriteKey("SMask");
+		dict->WriteNewObjectReferenceValue(softMask);
+	}
+	(void)components;
+	PDFStream* stream = oc.StartPDFStream(dict);
+	stream->GetWriteStream()->Write(reinterpret_cast<const IOBasicTypes::Byte*>(samples),
+									static_cast<IOBasicTypes::LongBufferSizeType>(sampleBytes));
+	oc.EndPDFStream(stream);
+	oc.EndIndirectObject();
+	return id;
+}
+
+void drawImageXObject(PageContentContext* cxt, PDFPage* page, ObjectIDType imageId, double x,
+					  double y, double destW, double destH) {
+	const std::string name = page->GetResourcesDictionary().AddImageXObjectMapping(imageId);
+	cxt->q();
+	cxt->cm(destW, 0, 0, destH, x, y);
+	cxt->Do(name);
+	cxt->Q();
 }
 
 void fromColor(ColorSlot& slot, const ecs::CColor& color) {
@@ -799,8 +929,8 @@ bool isImageFrame(MEcs& ecs, entt::entity entity) {
 	return ref.kind == ecs::CAssetRef::Kind::Image && !ref.path.empty();
 }
 
-void emitImage(PageContentContext* cxt, PDFWriter& pdf, MEcs& ecs, entt::entity entity,
-			   const glm::mat4& m, const PageMap& map) {
+void emitImage(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, MEcs& ecs,
+			   entt::entity entity, const glm::mat4& m, const PageMap& map) {
 	const auto& ref = ecs.getComponent<ecs::CAssetRef>(entity);
 	const auto& rect = ecs.getComponent<ecs::CRectangle>(entity);
 	if (rect.width <= 0.f || rect.height <= 0.f) {
@@ -812,39 +942,45 @@ void emitImage(PageContentContext* cxt, PDFWriter& pdf, MEcs& ecs, entt::entity 
 		spdlog::warn("[rigPdfWrite] image missing path='{}'", ref.path);
 		return;
 	}
-	std::string flatPath;
-	if (gForceDeviceCmyk) {
-		// X-1a: flatten alpha onto white so DrawImage does not emit a soft mask.
-		const auto ext = std::filesystem::path(path).extension().string();
-		std::string lower = ext;
-		std::transform(lower.begin(), lower.end(), lower.begin(),
-					   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-		if (lower == ".png" || lower == ".tif" || lower == ".tiff" || lower == ".webp" ||
-			lower == ".gif") {
-			flatPath = (std::filesystem::temp_directory_path() /
-						(std::filesystem::path(path).stem().string() + ".x1a-flat.png"))
-						   .string();
-			if (rig::image::flattenOnWhiteToPng(path, flatPath, 0)) {
-				path = flatPath;
-			} else {
-				spdlog::warn("[rigPdfWrite] X-1a flatten failed path='{}'", path);
-			}
+
+	const bool alreadyCmykJpeg = jpegIsDeviceCmyk(pdf, path);
+	const bool rewriteColour = (gForceDeviceCmyk || gTagUntaggedRgb) && !alreadyCmykJpeg;
+
+	double dimW = 0.0;
+	double dimH = 0.0;
+	rig::pixel::Raster raster;
+	std::vector<std::uint8_t> rgb;
+	std::vector<std::uint8_t> alpha;
+	std::vector<std::uint8_t> cmyk;
+	ObjectIDType imageId = 0;
+
+	if (rewriteColour) {
+		if (!rig::image::load(path, raster, 0) || raster.width < 1 || raster.height < 1) {
+			spdlog::warn("[rigPdfWrite] image decode failed path='{}'", path);
+			return;
 		}
+		if (gForceDeviceCmyk) {
+			rig::image::flattenOnWhiteInPlace(raster);
+		}
+		dimW = static_cast<double>(raster.width);
+		dimH = static_cast<double>(raster.height);
+	} else {
+		const auto dims = pdf.GetImageDimensions(path);
+		dimW = dims.first;
+		dimH = dims.second;
 	}
-	const auto dims = pdf.GetImageDimensions(path);
-	if (dims.first <= 0.0 || dims.second <= 0.0) {
+	if (dimW <= 0.0 || dimH <= 0.0) {
 		spdlog::warn("[rigPdfWrite] image dimensions unknown path='{}'", path);
 		return;
 	}
+
 	ecs::CImageFit fit;
 	if (ecs.hasComponent<ecs::CImageFit>(entity)) {
 		fit = ecs.getComponent<ecs::CImageFit>(entity);
 	}
-	// 72 ppi natural size in page units (1 px = 1 PDF point via map.k).
 	const float pxPerLocal = map.k > 0.0 ? static_cast<float>(map.k) : 0.f;
-	const auto place =
-		ecs::resolveImageContent(rect.width, rect.height, static_cast<float>(dims.first),
-								 static_cast<float>(dims.second), fit, pxPerLocal);
+	const auto place = ecs::resolveImageContent(rect.width, rect.height, static_cast<float>(dimW),
+												static_cast<float>(dimH), fit, pxPerLocal);
 	if (place.width <= 0.f || place.height <= 0.f) {
 		return;
 	}
@@ -881,22 +1017,49 @@ void emitImage(PageContentContext* cxt, PDFWriter& pdf, MEcs& ecs, entt::entity 
 		cxt->W();
 		cxt->n();
 	}
+
 	pdf.PausePageContentContext(cxt);
-	AbstractContentContext::ImageOptions opt;
-	opt.transformationMethod = AbstractContentContext::eFit;
-	opt.boundingBoxWidth = destW;
-	opt.boundingBoxHeight = destH;
-	opt.fitProportional = false;
-	opt.fitPolicy = AbstractContentContext::eAlways;
-	if (cxt->DrawImage(cBl.x, cBl.y, path, opt) != PDFHummus::eSuccess) {
-		spdlog::warn("[rigPdfWrite] DrawImage failed path='{}'", path);
+	if (rewriteColour) {
+		bool translucent = false;
+		rgbaToRgb8(raster, rgb, alpha, &translucent);
+		if (gForceDeviceCmyk) {
+			if (!rgb8ToCmyk8Print(rgb, cmyk)) {
+				spdlog::warn("[rigPdfWrite] CMYK convert failed path='{}'", path);
+			} else {
+				imageId = writeRawImageXObject(pdf, raster.width, raster.height, 4, cmyk.data(),
+											   cmyk.size(), 0, true, false, 0);
+			}
+		} else {
+			const ObjectIDType iccId = ensurePolicyRgbIcc(pdf);
+			if (iccId == 0) {
+				spdlog::warn("[rigPdfWrite] X-4 missing untagged RGB ICC path='{}'", gSrcIccPath);
+			} else {
+				ObjectIDType smask = 0;
+				if (translucent && !alpha.empty()) {
+					smask = writeRawImageXObject(pdf, raster.width, raster.height, 1, alpha.data(),
+												 alpha.size(), 0, false, true, 0);
+				}
+				imageId = writeRawImageXObject(pdf, raster.width, raster.height, 3, rgb.data(),
+											   rgb.size(), iccId, false, false, smask);
+			}
+		}
+	}
+
+	if (imageId != 0 && page) {
+		drawImageXObject(cxt, page, imageId, cBl.x, cBl.y, destW, destH);
+	} else {
+		AbstractContentContext::ImageOptions opt;
+		opt.transformationMethod = AbstractContentContext::eFit;
+		opt.boundingBoxWidth = destW;
+		opt.boundingBoxHeight = destH;
+		opt.fitProportional = false;
+		opt.fitPolicy = AbstractContentContext::eAlways;
+		if (cxt->DrawImage(cBl.x, cBl.y, path, opt) != PDFHummus::eSuccess) {
+			spdlog::warn("[rigPdfWrite] DrawImage failed path='{}'", path);
+		}
 	}
 	if (needsClip) {
 		cxt->Q();
-	}
-	if (!flatPath.empty()) {
-		std::error_code rmEc;
-		std::filesystem::remove(flatPath, rmEc);
 	}
 }
 
@@ -1262,7 +1425,7 @@ int iccChannelsFor(const ecs::CProject& project) {
 	return 3;
 }
 
-ObjectIDType writeIccProfile(PDFWriter& pdf, const std::string& path, int channels = 3) {
+ObjectIDType writeIccProfile(PDFWriter& pdf, const std::string& path, int channels) {
 	std::ifstream in(path, std::ios::binary);
 	if (!in) {
 		spdlog::warn("[rigPdfWrite] outputProfile not readable path='{}'", path);
@@ -1716,28 +1879,34 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 
 	applyExportToProject(ecs, opts);
 
-	struct ForceCmykGuard {
-		bool prev = false;
+	struct ColorExportGuard {
+		bool prevCmyk = false;
+		bool prevTag = false;
 		std::string prevSrc;
 		std::string prevDst;
 		color::RenderingIntent prevIntent = color::RenderingIntent::RelativeColorimetric;
-		explicit ForceCmykGuard(bool on, const PdfExportOptions& o)
-			: prev(gForceDeviceCmyk), prevSrc(gSrcIccPath), prevDst(gDstIccPath),
-			  prevIntent(gIntent) {
-			gForceDeviceCmyk = on;
-			gRefuseVectorTransparency = on;
+		ObjectIDType prevIcc = 0;
+		explicit ColorExportGuard(const PdfExportOptions& o)
+			: prevCmyk(gForceDeviceCmyk), prevTag(gTagUntaggedRgb), prevSrc(gSrcIccPath),
+			  prevDst(gDstIccPath), prevIntent(gIntent), prevIcc(gPolicyRgbIccObject) {
+			gForceDeviceCmyk = wantsPdfX1a(o);
+			gTagUntaggedRgb = wantsPdfX4(o);
+			gRefuseVectorTransparency = gForceDeviceCmyk;
 			gSrcIccPath = o.untaggedRgbProfilePath;
 			gDstIccPath = o.outputProfile;
 			gIntent = color::parseRenderingIntent(o.renderingIntent);
+			gPolicyRgbIccObject = 0;
 		}
-		~ForceCmykGuard() {
-			gForceDeviceCmyk = prev;
+		~ColorExportGuard() {
+			gForceDeviceCmyk = prevCmyk;
+			gTagUntaggedRgb = prevTag;
 			gRefuseVectorTransparency = false;
 			gSrcIccPath = prevSrc;
 			gDstIccPath = prevDst;
 			gIntent = prevIntent;
+			gPolicyRgbIccObject = prevIcc;
 		}
-	} forceCmykGuard(wantsPdfX1a(opts), opts);
+	} colorExportGuard(opts);
 
 	PDFWriter pdfWriter;
 	const PDFCreationSettings creation(opts.compressStreams, true);
@@ -1819,7 +1988,7 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 					 separations, overprints);
 		}
 		if (!isText && isImageFrame(ecs, entity)) {
-			emitImage(cxt, pdfWriter, ecs, entity, m, map);
+			emitImage(cxt, pdfPage, pdfWriter, ecs, entity, m, map);
 		}
 		if (isText) {
 			emitText(pdfWriter, cxt, pdfPage, ecs, entity, ecs.getComponent<ecs::CText>(entity), m,
