@@ -35,6 +35,12 @@ struct PdfExportOptions {
 	std::string pdfX;
 	std::string outputCondition;
 	std::string outputProfile;
+	/// Well-known RGB token for untagged raster (document policy). Absent/empty = srgb.
+	std::string untaggedRgbProfile;
+	/// Host path to the ICC for `untaggedRgbProfile` (resolved by the host).
+	std::string untaggedRgbProfilePath;
+	/// ICC intent kebab literal; empty = relative-colorimetric.
+	std::string renderingIntent;
 	std::string markFontPath;
 	/// When false, page content stays uncompressed (pack smokes that scan operators).
 	bool compressStreams = true;

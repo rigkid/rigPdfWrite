@@ -16,6 +16,9 @@
 #include "CRelationship.h"
 #include "CText.h"
 #include "CTransform.h"
+#include "ColorConvert.h"
+#include "ColorIcc.h"
+#include "Image.h"
 #include "LayoutLayers.h"
 #include "Rigz.h"
 
@@ -34,6 +37,7 @@
 
 #include <glm/glm.hpp>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -164,6 +168,14 @@ std::vector<entt::entity> spreadPagesForEmit(MEcs& ecs, entt::entity page) {
 		out.push_back(page);
 		return out;
 	}
+	bool allPages = false;
+	for (auto e : ecs.view<ecs::CLayoutFacing>()) {
+		allPages = ecs.getComponent<ecs::CLayoutFacing>(e).allPagesSpread;
+		break;
+	}
+	if (allPages) {
+		return pages;
+	}
 	if (idx == 0) {
 		out.push_back(pages[0]);
 		return out;
@@ -212,8 +224,8 @@ bool itemPageFootprint(MEcs& ecs, entt::entity e, float& x, float& y, float& w, 
 }
 
 /** True when @p item on @p parent intersects @p target trim+bleed in spread space. */
-bool footprintCrossesPage(MEcs& ecs, entt::entity item, entt::entity parent,
-						  entt::entity target, const std::vector<entt::entity>& spread) {
+bool footprintCrossesPage(MEcs& ecs, entt::entity item, entt::entity parent, entt::entity target,
+						  const std::vector<entt::entity>& spread) {
 	if (parent == target || !ecs.hasComponent<ecs::CPage>(target)) {
 		return false;
 	}
@@ -318,6 +330,25 @@ struct ResolvedStyle {
 using SeparationCache = std::map<std::string, ObjectIDType>;
 using OverprintCache = std::map<int, ObjectIDType>;
 
+bool wantsPdfX1a(const PdfExportOptions& opts) {
+	return opts.pdfX.find("X-1a") != std::string::npos;
+}
+
+bool wantsPdfX4(const PdfExportOptions& opts) {
+	return opts.pdfX.find("X-4") != std::string::npos;
+}
+
+// Set for the duration of writeFile when exporting PDF/X-1a.
+thread_local bool gForceDeviceCmyk = false;
+thread_local bool gRefuseVectorTransparency = false;
+thread_local std::string gSrcIccPath;
+thread_local std::string gDstIccPath;
+thread_local color::RenderingIntent gIntent = color::RenderingIntent::RelativeColorimetric;
+
+glm::vec4 convertRgbSlotToCmyk(float r, float g, float b) {
+	return color::rgbToCmykIcc(glm::vec3(r, g, b), gSrcIccPath, gDstIccPath, gIntent);
+}
+
 void fromColor(ColorSlot& slot, const ecs::CColor& color) {
 	slot.on = true;
 	slot.r = color.rgba.r;
@@ -328,10 +359,30 @@ void fromColor(ColorSlot& slot, const ecs::CColor& color) {
 	slot.y = color.cmyk.z;
 	slot.k = color.cmyk.w;
 	slot.useCmyk = (color.cmyk.x + color.cmyk.y + color.cmyk.z + color.cmyk.w) > 0.f;
+	if (gForceDeviceCmyk && !slot.useCmyk && color.ink.empty()) {
+		const glm::vec4 cmyk = convertRgbSlotToCmyk(slot.r, slot.g, slot.b);
+		slot.c = cmyk.x;
+		slot.m = cmyk.y;
+		slot.y = cmyk.z;
+		slot.k = cmyk.w;
+		slot.useCmyk = true;
+	}
 	slot.ink = color.ink;
 	slot.spot = !color.ink.empty();
 	slot.overprintFill = color.overprintFill;
 	slot.overprintStroke = color.overprintStroke;
+}
+
+void forceSlotCmykFromRgb(ColorSlot& slot) {
+	if (!gForceDeviceCmyk || slot.useCmyk || slot.spot) {
+		return;
+	}
+	const glm::vec4 cmyk = convertRgbSlotToCmyk(slot.r, slot.g, slot.b);
+	slot.c = cmyk.x;
+	slot.m = cmyk.y;
+	slot.y = cmyk.z;
+	slot.k = cmyk.w;
+	slot.useCmyk = true;
 }
 
 /// Text ink: CText.rgba is the screen value; a CPaintFill on the same entity
@@ -348,6 +399,7 @@ ColorSlot textFillSlot(MEcs& ecs, entt::entity entity, const ecs::CText& text) {
 			fromColor(slot, ecs.getComponent<ecs::CColor>(paint));
 		}
 	}
+	forceSlotCmykFromRgb(slot);
 	return slot;
 }
 
@@ -382,6 +434,8 @@ ResolvedStyle resolveStyle(MEcs& ecs, entt::entity entity) {
 			fromColor(out.stroke, ecs.getComponent<ecs::CColor>(stroke.paint));
 		}
 	}
+	forceSlotCmykFromRgb(out.fill);
+	forceSlotCmykFromRgb(out.stroke);
 	return out;
 }
 
@@ -752,11 +806,30 @@ void emitImage(PageContentContext* cxt, PDFWriter& pdf, MEcs& ecs, entt::entity 
 	if (rect.width <= 0.f || rect.height <= 0.f) {
 		return;
 	}
-	const std::string path = resolveImagePath(ecs, ref.path);
+	std::string path = resolveImagePath(ecs, ref.path);
 	std::error_code ec;
 	if (path.empty() || !std::filesystem::exists(path, ec)) {
 		spdlog::warn("[rigPdfWrite] image missing path='{}'", ref.path);
 		return;
+	}
+	std::string flatPath;
+	if (gForceDeviceCmyk) {
+		// X-1a: flatten alpha onto white so DrawImage does not emit a soft mask.
+		const auto ext = std::filesystem::path(path).extension().string();
+		std::string lower = ext;
+		std::transform(lower.begin(), lower.end(), lower.begin(),
+					   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		if (lower == ".png" || lower == ".tif" || lower == ".tiff" || lower == ".webp" ||
+			lower == ".gif") {
+			flatPath = (std::filesystem::temp_directory_path() /
+						(std::filesystem::path(path).stem().string() + ".x1a-flat.png"))
+						   .string();
+			if (rig::image::flattenOnWhiteToPng(path, flatPath, 0)) {
+				path = flatPath;
+			} else {
+				spdlog::warn("[rigPdfWrite] X-1a flatten failed path='{}'", path);
+			}
+		}
 	}
 	const auto dims = pdf.GetImageDimensions(path);
 	if (dims.first <= 0.0 || dims.second <= 0.0) {
@@ -820,6 +893,10 @@ void emitImage(PageContentContext* cxt, PDFWriter& pdf, MEcs& ecs, entt::entity 
 	}
 	if (needsClip) {
 		cxt->Q();
+	}
+	if (!flatPath.empty()) {
+		std::error_code rmEc;
+		std::filesystem::remove(flatPath, rmEc);
 	}
 }
 
@@ -1307,13 +1384,18 @@ void setBoxes(PDFPage* pdfPage, const ecs::CPage& page, const PageMap& map) {
 }
 
 void applyExportToProject(MEcs& ecs, const PdfExportOptions& opts) {
-	if (opts.pdfX.empty() && opts.outputCondition.empty() && opts.outputProfile.empty()) {
+	if (opts.pdfX.empty() && opts.outputCondition.empty() && opts.outputProfile.empty() &&
+		opts.untaggedRgbProfile.empty() && opts.renderingIntent.empty()) {
 		return;
 	}
 	for (auto e : ecs.view<ecs::CProject>()) {
 		auto& p = ecs.getComponent<ecs::CProject>(e);
 		if (!opts.pdfX.empty()) {
 			p.pdfX = opts.pdfX;
+			// POD / PDF/X: unknown trapping is not claimed.
+			if (p.trapped.empty() || p.trapped == "unknown") {
+				p.trapped = "false";
+			}
 		}
 		if (!opts.outputCondition.empty()) {
 			p.outputCondition = opts.outputCondition;
@@ -1321,8 +1403,25 @@ void applyExportToProject(MEcs& ecs, const PdfExportOptions& opts) {
 		if (!opts.outputProfile.empty()) {
 			p.outputProfile = opts.outputProfile;
 		}
+		if (!opts.untaggedRgbProfile.empty()) {
+			p.untaggedRgbProfile = opts.untaggedRgbProfile;
+		}
+		if (!opts.renderingIntent.empty()) {
+			p.renderingIntent = opts.renderingIntent;
+		}
 		break;
 	}
+}
+
+EPDFVersion pdfVersionForExport(const PdfExportOptions& opts) {
+	const std::string& x = opts.pdfX;
+	if (x.find("X-4") != std::string::npos) {
+		return ePDFVersion16;
+	}
+	if (x.find("X-1a") != std::string::npos || x.find("X-3") != std::string::npos) {
+		return ePDFVersion13;
+	}
+	return ePDFVersion14;
 }
 
 bool wantsMarks(const PdfExportOptions& opts) {
@@ -1345,7 +1444,8 @@ void ensureMarkSlug(ecs::CPage& page, const PdfExportOptions& opts) {
 void markStroke(PageContentContext* cxt, double x0, double y0, double x1, double y1,
 				double width = 0.25) {
 	cxt->w(width);
-	cxt->RG(0.0, 0.0, 0.0);
+	// Registration-like ink on every plate (not DeviceRGB — PDF/X rejects RGB marks).
+	cxt->k(1.0, 1.0, 1.0, 1.0);
 	cxt->m(x0, y0);
 	cxt->l(x1, y1);
 	cxt->S();
@@ -1362,7 +1462,7 @@ void markRegistration(PageContentContext* cxt, double cx, double cy, double r) {
 	markStroke(cxt, cx, cy - r, cx, cy + r, 0.25);
 	const double k = 0.5522847498 * r;
 	cxt->w(0.25);
-	cxt->RG(0.0, 0.0, 0.0);
+	cxt->k(1.0, 1.0, 1.0, 1.0);
 	cxt->m(cx + r, cy);
 	cxt->c(cx + r, cy + k, cx + k, cy + r, cx, cy + r);
 	cxt->c(cx - k, cy + r, cx - r, cy + k, cx - r, cy);
@@ -1468,6 +1568,49 @@ std::vector<EmitSheet> buildSheets(const std::vector<entt::entity>& pages, bool 
 	return sheets;
 }
 
+void collectTransparencyProblems(MEcs& ecs, const std::vector<entt::entity>& pages,
+								 std::vector<PdfWriteProblem>& out) {
+	auto onPage = [&](entt::entity e) {
+		if (!ecs.hasComponent<ecs::CRelationship>(e)) {
+			return false;
+		}
+		const auto parent = ecs.getComponent<ecs::CRelationship>(e).parent;
+		for (auto page : pages) {
+			if (parent == page) {
+				return true;
+			}
+		}
+		return false;
+	};
+	auto push = [&](const std::string& msg, entt::entity e, int pageIndex) {
+		out.push_back({"transparency", msg, ecs.entityName(e), pageIndex});
+	};
+	for (auto e : ecs.getAllEntities()) {
+		if (!onPage(e) || hidden(ecs, e)) {
+			continue;
+		}
+		int pageIndex = -1;
+		if (ecs.hasComponent<ecs::CRelationship>(e)) {
+			const auto parent = ecs.getComponent<ecs::CRelationship>(e).parent;
+			if (ecs.hasComponent<ecs::CPage>(parent)) {
+				pageIndex = ecs.getComponent<ecs::CPage>(parent).index;
+			}
+		}
+		if (ecs.hasComponent<ecs::CColor>(e)) {
+			const auto& c = ecs.getComponent<ecs::CColor>(e);
+			if (c.rgba.a < 0.999f) {
+				push("vector colour opacity is not flattened for PDF/X-1a", e, pageIndex);
+			}
+		}
+		if (ecs.hasComponent<ecs::CDrawStyle>(e)) {
+			const auto& s = ecs.getComponent<ecs::CDrawStyle>(e);
+			if (s.fillA < 0.999f || s.strokeA < 0.999f) {
+				push("draw style opacity is not flattened for PDF/X-1a", e, pageIndex);
+			}
+		}
+	}
+}
+
 void collectFontProblems(MEcs& ecs, const std::vector<entt::entity>& pages,
 						 const PdfExportOptions& opts, std::vector<PdfWriteProblem>& out) {
 	for (auto pageEntity : pages) {
@@ -1556,8 +1699,11 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 	});
 
 	collectFontProblems(ecs, pages, opts, result.problems);
+	if (wantsPdfX1a(opts)) {
+		collectTransparencyProblems(ecs, pages, result.problems);
+	}
 	if (opts.strictFonts && !result.problems.empty()) {
-		spdlog::error("[rigPdfWrite] {} font problem(s); refusing write under strictFonts",
+		spdlog::error("[rigPdfWrite] {} problem(s); refusing write under strictFonts",
 					  result.problems.size());
 		return result;
 	}
@@ -1570,9 +1716,33 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 
 	applyExportToProject(ecs, opts);
 
+	struct ForceCmykGuard {
+		bool prev = false;
+		std::string prevSrc;
+		std::string prevDst;
+		color::RenderingIntent prevIntent = color::RenderingIntent::RelativeColorimetric;
+		explicit ForceCmykGuard(bool on, const PdfExportOptions& o)
+			: prev(gForceDeviceCmyk), prevSrc(gSrcIccPath), prevDst(gDstIccPath),
+			  prevIntent(gIntent) {
+			gForceDeviceCmyk = on;
+			gRefuseVectorTransparency = on;
+			gSrcIccPath = o.untaggedRgbProfilePath;
+			gDstIccPath = o.outputProfile;
+			gIntent = color::parseRenderingIntent(o.renderingIntent);
+		}
+		~ForceCmykGuard() {
+			gForceDeviceCmyk = prev;
+			gRefuseVectorTransparency = false;
+			gSrcIccPath = prevSrc;
+			gDstIccPath = prevDst;
+			gIntent = prevIntent;
+		}
+	} forceCmykGuard(wantsPdfX1a(opts), opts);
+
 	PDFWriter pdfWriter;
 	const PDFCreationSettings creation(opts.compressStreams, true);
-	if (pdfWriter.StartPDF(path, ePDFVersion14, LogConfiguration::DefaultLogConfiguration(),
+	const EPDFVersion pdfVersion = pdfVersionForExport(opts);
+	if (pdfWriter.StartPDF(path, pdfVersion, LogConfiguration::DefaultLogConfiguration(),
 						   creation) != PDFHummus::eSuccess) {
 		spdlog::error("[rigPdfWrite] StartPDF failed path='{}'", path);
 		result.problems.push_back({"start_failed", "StartPDF failed", {}, -1});
@@ -1673,8 +1843,8 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 				omittedByLayerTag(ecs, entity, opts) || !onPage(ecs, entity, pageEntity)) {
 				continue;
 			}
-			emitOneItem(cxt, pdfPage, entity, pageEntity,
-						pageLocalMatrix(ecs, entity, pageEntity), map);
+			emitOneItem(cxt, pdfPage, entity, pageEntity, pageLocalMatrix(ecs, entity, pageEntity),
+						map);
 		}
 		// Per-page POD sheets: also paint geometry from other leaves of the same
 		// spread whose footprint crosses this trim+bleed (RigWorks facing rule).
