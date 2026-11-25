@@ -13,11 +13,16 @@
 #include "CLayout.h"
 #include "CPage.h"
 #include "CProject.h"
+#include "CRectangle.h"
 #include "CText.h"
+#include "CTransform.h"
+#include "DocumentEnvelope.h"
 #include "LayoutLayers.h"
 #include "rig/create.h"
 
 #include <GLFW/glfw3.h>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -79,6 +84,7 @@ void PdfApp::setup() {
 	meta.outputCondition = "FOGRA39";
 	meta.trapped = "false";
 	ecs->addComponent<rigkit::ecs::CProject>(project, meta);
+	rigkit::project::bindDocument(ecs->registry(), project);
 
 	auto page = ecs->createEntity("page");
 	rigkit::ecs::CPage sheet;
@@ -151,6 +157,50 @@ void PdfApp::setup() {
 	ecs->addComponent<rigkit::ecs::CTransform>(label, labelXf);
 	rig::parentTo(*ecs, label, page);
 
+	// +90° plain run — selectable Tj must carry a non-identity text matrix.
+	auto turned = ecs->createEntity("turned");
+	rigkit::ecs::CText spun;
+	spun.text = "TURN";
+	spun.font = fontEnt;
+	spun.fontSize = 11.f;
+	spun.rgba = {0.1f, 0.1f, 0.12f, 1.f};
+	ecs->addComponent<rigkit::ecs::CText>(turned, spun);
+	rigkit::ecs::CTransform spunXf;
+	spunXf.position = {40.f, 180.f, 0.f};
+	spunXf.setEulerRadians({0.f, 0.f, 1.57079632679f}); // +π/2
+	ecs->addComponent<rigkit::ecs::CTransform>(turned, spunXf);
+	rig::parentTo(*ecs, turned, page);
+
+	namespace fs = std::filesystem;
+	const fs::path smokeImg = fs::path(AppPaths::getDataDir()) / "export" / "smoke_turn.png";
+	{
+		fs::create_directories(smokeImg.parent_path());
+		// Minimal 2×2 RGB PNG (IHDR + IDAT + IEND) so DrawImage has a file.
+		static const unsigned char kPng[] = {
+			0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49,
+			0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02,
+			0x00, 0x00, 0x00, 0xFD, 0xD4, 0x9A, 0x73, 0x00, 0x00, 0x00, 0x13, 0x49, 0x44,
+			0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xC0, 0xC0, 0x00, 0x25, 0xFE,
+			0xFF, 0x67, 0x00, 0x00, 0x22, 0xED, 0x04, 0xFC, 0x0C, 0x0F, 0x7F, 0xCC, 0x00,
+			0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82};
+		std::ofstream png(smokeImg, std::ios::binary);
+		png.write(reinterpret_cast<const char*>(kPng), sizeof(kPng));
+	}
+	auto pic = ecs->createEntity("turned-pic");
+	rigkit::ecs::CAssetRef picRef;
+	picRef.kind = rigkit::ecs::CAssetRef::Kind::Image;
+	picRef.path = smokeImg.string();
+	ecs->addComponent(pic, picRef);
+	rigkit::ecs::CRectangle picRect;
+	picRect.width = 20.f;
+	picRect.height = 12.f;
+	ecs->addComponent(pic, picRect);
+	rigkit::ecs::CTransform picXf;
+	picXf.position = {80.f, 160.f, 0.f};
+	picXf.setEulerRadians({0.f, 0.f, 1.57079632679f});
+	ecs->addComponent(pic, picXf);
+	rig::parentTo(*ecs, pic, page);
+
 	// Unique RGB fills survive as `rg` operators when streams are uncompressed.
 	constexpr const char* kVisibleInk = "0.101 0.202 0.303";
 	constexpr const char* kHiddenInk = "0.707 0.808 0.909";
@@ -176,7 +226,6 @@ void PdfApp::setup() {
 	rig::parentTo(*ecs, guideMark, page);
 	rigkit::layout::assignDocumentLayer(*ecs, guideMark, guideLayer);
 
-	namespace fs = std::filesystem;
 	const fs::path out = fs::path(AppPaths::getDataDir()) / "export" / "page.pdf";
 	rigkit::pdf::PdfExportOptions opts;
 	if (m_smoke) {
@@ -233,6 +282,77 @@ void PdfApp::setup() {
 			}
 			if (bytes.find(kGuideInk) != std::string::npos) {
 				spdlog::error("pdf --smoke-pdf: guide-tagged layer fill still printed");
+				std::exit(1);
+			}
+			// Unrotated plain run keeps identity Tm; +90° run advances down the page.
+			if (bytes.find("1 0 0 1 ") == std::string::npos &&
+				bytes.find("1.00000 0.00000 0.00000 1.00000 ") == std::string::npos) {
+				// Hummus may format as "1 0 0 1 Tx Ty Tm"
+				spdlog::warn("pdf --smoke-pdf: identity Tm not found as plain ints (format?)");
+			}
+			const bool hasTurnedTm =
+				bytes.find("0 -1 1 0 ") != std::string::npos ||
+				bytes.find("0.00000 -1.00000 1.00000 0.00000 ") != std::string::npos ||
+				bytes.find("-0 ") != std::string::npos; // tolerate -0
+			// Also accept "0 -1.0 1.0 0" style with decimals from cm/Tm.
+			auto hasNearTurn = [&]() {
+				// Look for a Tm whose |a|≈0 and |b|≈1 (advance down).
+				const std::string needle = " Tm";
+				size_t pos = 0;
+				while ((pos = bytes.find(needle, pos)) != std::string::npos) {
+					size_t start = pos;
+					int spaces = 0;
+					while (start > 0 && spaces < 6) {
+						--start;
+						if (bytes[start] == ' ' || bytes[start] == '\n') {
+							++spaces;
+						} else if (bytes[start] < 32) {
+							break;
+						}
+					}
+					const std::string win = bytes.substr(start, pos - start);
+					// crude: first two numbers near 0 and -1 / 1
+					double a = 0, b = 0, c = 0, d = 0;
+					if (std::sscanf(win.c_str(), "%lf %lf %lf %lf", &a, &b, &c, &d) == 4) {
+						if (std::fabs(a) < 0.05 && std::fabs(std::fabs(b) - 1.0) < 0.05 &&
+							std::fabs(std::fabs(c) - 1.0) < 0.05 && std::fabs(d) < 0.05) {
+							return true;
+						}
+					}
+					pos += needle.size();
+				}
+				return false;
+			};
+			if (!hasTurnedTm && !hasNearTurn()) {
+				spdlog::error("pdf --smoke-pdf: missing rotated text matrix for TURN");
+				std::exit(1);
+			}
+			auto hasRotatedImageCm = [&]() {
+				const std::string needle = " cm";
+				size_t pos = 0;
+				while ((pos = bytes.find(needle, pos)) != std::string::npos) {
+					size_t start = pos;
+					int spaces = 0;
+					while (start > 0 && spaces < 6) {
+						--start;
+						if (bytes[start] == ' ' || bytes[start] == '\n') {
+							++spaces;
+						}
+					}
+					const std::string win = bytes.substr(start, pos - start);
+					double a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
+					if (std::sscanf(win.c_str(), "%lf %lf %lf %lf %lf %lf", &a, &b, &c, &d, &e,
+									&f) == 6) {
+						if (std::fabs(b) > 0.5 || std::fabs(c) > 0.5) {
+							return true;
+						}
+					}
+					pos += needle.size();
+				}
+				return false;
+			};
+			if (!hasRotatedImageCm()) {
+				spdlog::error("pdf --smoke-pdf: missing rotated image cm");
 				std::exit(1);
 			}
 		}

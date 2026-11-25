@@ -118,6 +118,11 @@ endif()
 target_include_directories(${PACK_NAME} PUBLIC
 	$<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/src>
 )
+# CLayoutBake POD only (no link to rigLayout) — text-frame clip for baked runs.
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../rigLayout/src/LayoutCompose.h")
+	target_include_directories(${PACK_NAME} PRIVATE
+		"${CMAKE_CURRENT_LIST_DIR}/../rigLayout/src")
+endif()
 
 if(RIGPDF_HAS_VARFONT)
 	set(_rigComponent_src "${CMAKE_CURRENT_LIST_DIR}/../rigComponent/src")

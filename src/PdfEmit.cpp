@@ -18,7 +18,9 @@
 #include "CTransform.h"
 #include "ColorConvert.h"
 #include "ColorIcc.h"
+#include "DocumentEnvelope.h"
 #include "Image.h"
+#include "LayoutCompose.h"
 #include "LayoutLayers.h"
 #include "Rigz.h"
 
@@ -285,6 +287,58 @@ glm::dvec2 xform(const glm::mat4& m, float x, float y) {
 	return {p.x, p.y};
 }
 
+/** Unit text / image basis in PDF space from a page-local matrix. */
+struct PdfBasis {
+	double a = 1.0; // advance X
+	double b = 0.0; // advance Y
+	double c = 0.0; // ascender X
+	double d = 1.0; // ascender Y
+	double e = 0.0; // origin X
+	double f = 0.0; // origin Y
+};
+
+PdfBasis pageBasis(const glm::mat4& m, const PageMap& map) {
+	const auto o = map.toPdf(xform(m, 0.f, 0.f));
+	const auto px = map.toPdf(xform(m, 1.f, 0.f));
+	const auto py = map.toPdf(xform(m, 0.f, 1.f));
+	double ax = px.x - o.x;
+	double ay = px.y - o.y;
+	// Ascender is opposite page-down (+Y): type grows up the page.
+	double cx = o.x - py.x;
+	double cy = o.y - py.y;
+	const double alen = std::hypot(ax, ay);
+	const double clen = std::hypot(cx, cy);
+	if (alen > 1e-9) {
+		ax /= alen;
+		ay /= alen;
+	} else {
+		ax = 1.0;
+		ay = 0.0;
+	}
+	if (clen > 1e-9) {
+		cx /= clen;
+		cy /= clen;
+	} else {
+		cx = 0.0;
+		cy = 1.0;
+	}
+	return {ax, ay, cx, cy, o.x, o.y};
+}
+
+void strokeAlongBasis(PageContentContext* cxt, const PdfBasis& basis, double advance,
+					  double ascenderOffset, double thick) {
+	if (!cxt || !(advance > 0.0) || !(thick > 0.0)) {
+		return;
+	}
+	cxt->w(thick);
+	cxt->J(0);
+	const double x0 = basis.e + basis.c * ascenderOffset;
+	const double y0 = basis.f + basis.d * ascenderOffset;
+	cxt->m(x0, y0);
+	cxt->l(x0 + basis.a * advance, y0 + basis.b * advance);
+	cxt->S();
+}
+
 int pdfCap(ecs::CDrawStyle::StrokeCap cap) {
 	switch (cap) {
 	case ecs::CDrawStyle::StrokeCap::Round:
@@ -316,6 +370,7 @@ struct ColorSlot {
 	std::string ink;
 	float r = 0.f, g = 0.f, b = 0.f;
 	float c = 0.f, m = 0.f, y = 0.f, k = 0.f;
+	float a = 1.f;
 };
 
 struct ResolvedStyle {
@@ -330,6 +385,7 @@ struct ResolvedStyle {
 
 using SeparationCache = std::map<std::string, ObjectIDType>;
 using OverprintCache = std::map<int, ObjectIDType>;
+using OpacityCache = std::map<int, ObjectIDType>;
 
 bool wantsPdfX1a(const PdfExportOptions& opts) {
 	return opts.pdfX.find("X-1a") != std::string::npos;
@@ -378,6 +434,82 @@ bool jpegIsDeviceCmyk(PDFWriter& pdf, const std::string& path) {
 	}
 	const auto info = pdf.GetDocumentContext().GetJPEGImageHandler().RetrieveImageInformation(path);
 	return info.first && info.second.ColorComponentsCount == 4;
+}
+
+bool extensionIsTiff(const std::string& path) {
+	std::string lower = std::filesystem::path(path).extension().string();
+	std::transform(lower.begin(), lower.end(), lower.begin(),
+				   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	return lower == ".tif" || lower == ".tiff";
+}
+
+/** PhotometricInterpretation 5 = Separated (CMYK) in classic TIFF. */
+bool tiffIsDeviceCmyk(const std::string& path) {
+	if (!extensionIsTiff(path)) {
+		return false;
+	}
+	std::ifstream in(path, std::ios::binary);
+	if (!in) {
+		return false;
+	}
+	unsigned char bo[2] = {};
+	in.read(reinterpret_cast<char*>(bo), 2);
+	if (in.gcount() != 2) {
+		return false;
+	}
+	const bool le = bo[0] == 'I' && bo[1] == 'I';
+	const bool be = bo[0] == 'M' && bo[1] == 'M';
+	if (!le && !be) {
+		return false;
+	}
+	auto u16 = [&](const unsigned char* p) -> std::uint16_t {
+		return le ? static_cast<std::uint16_t>(p[0] | (p[1] << 8))
+				  : static_cast<std::uint16_t>((p[0] << 8) | p[1]);
+	};
+	auto u32 = [&](const unsigned char* p) -> std::uint32_t {
+		return le ? static_cast<std::uint32_t>(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24))
+				  : static_cast<std::uint32_t>((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]);
+	};
+	unsigned char magic[2] = {};
+	in.read(reinterpret_cast<char*>(magic), 2);
+	if (u16(magic) != 42) {
+		return false;
+	}
+	unsigned char ifdOff[4] = {};
+	in.read(reinterpret_cast<char*>(ifdOff), 4);
+	const auto off = u32(ifdOff);
+	in.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+	unsigned char countB[2] = {};
+	in.read(reinterpret_cast<char*>(countB), 2);
+	const auto count = u16(countB);
+	for (std::uint16_t i = 0; i < count; ++i) {
+		unsigned char ent[12] = {};
+		in.read(reinterpret_cast<char*>(ent), 12);
+		if (in.gcount() != 12) {
+			return false;
+		}
+		if (u16(ent) == 262) { // PhotometricInterpretation
+			const auto typ = u16(ent + 2);
+			const auto n = u32(ent + 4);
+			if (n < 1) {
+				return false;
+			}
+			std::uint32_t value = 0;
+			if (typ == 3 && n == 1) { // SHORT
+				value = u16(ent + 8);
+			} else if (typ == 4 && n == 1) { // LONG
+				value = u32(ent + 8);
+			} else {
+				return false;
+			}
+			return value == 5; // Separated / CMYK
+		}
+	}
+	return false;
+}
+
+bool imageIsDeviceCmyk(PDFWriter& pdf, const std::string& path) {
+	return jpegIsDeviceCmyk(pdf, path) || tiffIsDeviceCmyk(path);
 }
 
 void rgbaToRgb8(const rig::pixel::Raster& raster, std::vector<std::uint8_t>& rgb,
@@ -470,11 +602,11 @@ ObjectIDType writeRawImageXObject(PDFWriter& pdf, int width, int height, int com
 	return id;
 }
 
-void drawImageXObject(PageContentContext* cxt, PDFPage* page, ObjectIDType imageId, double x,
-					  double y, double destW, double destH) {
+void drawImageXObject(PageContentContext* cxt, PDFPage* page, ObjectIDType imageId,
+					  const glm::dvec2& cBl, const glm::dvec2& cBr, const glm::dvec2& cTl) {
 	const std::string name = page->GetResourcesDictionary().AddImageXObjectMapping(imageId);
 	cxt->q();
-	cxt->cm(destW, 0, 0, destH, x, y);
+	cxt->cm(cBr.x - cBl.x, cBr.y - cBl.y, cTl.x - cBl.x, cTl.y - cBl.y, cBl.x, cBl.y);
 	cxt->Do(name);
 	cxt->Q();
 }
@@ -484,6 +616,7 @@ void fromColor(ColorSlot& slot, const ecs::CColor& color) {
 	slot.r = color.rgba.r;
 	slot.g = color.rgba.g;
 	slot.b = color.rgba.b;
+	slot.a = color.rgba.a;
 	slot.c = color.cmyk.x;
 	slot.m = color.cmyk.y;
 	slot.y = color.cmyk.z;
@@ -523,6 +656,7 @@ ColorSlot textFillSlot(MEcs& ecs, entt::entity entity, const ecs::CText& text) {
 	slot.r = std::clamp(text.rgba.r, 0.f, 1.f);
 	slot.g = std::clamp(text.rgba.g, 0.f, 1.f);
 	slot.b = std::clamp(text.rgba.b, 0.f, 1.f);
+	slot.a = std::clamp(text.rgba.a, 0.f, 1.f);
 	if (ecs.hasComponent<ecs::CPaintFill>(entity)) {
 		const auto paint = ecs.getComponent<ecs::CPaintFill>(entity).paint;
 		if (paint != entt::null && ecs.hasComponent<ecs::CColor>(paint)) {
@@ -541,10 +675,12 @@ ResolvedStyle resolveStyle(MEcs& ecs, entt::entity entity) {
 		out.fill.r = s.fillR;
 		out.fill.g = s.fillG;
 		out.fill.b = s.fillB;
+		out.fill.a = s.fillA;
 		out.stroke.on = s.hasStroke;
 		out.stroke.r = s.strokeR;
 		out.stroke.g = s.strokeG;
 		out.stroke.b = s.strokeB;
+		out.stroke.a = s.strokeA;
 		out.strokeWidth = s.strokeWidth;
 		out.strokeCap = s.strokeCap;
 		out.strokeJoin = s.strokeJoin;
@@ -675,6 +811,46 @@ ObjectIDType ensureOverprint(PDFWriter& pdf, bool opFill, bool opStroke, Overpri
 	return id;
 }
 
+ObjectIDType ensureOpacity(PDFWriter& pdf, float fillA, float strokeA, OpacityCache& cache) {
+	const int key = (static_cast<int>(std::lround(std::clamp(fillA, 0.f, 1.f) * 1000.f)) << 16) |
+					static_cast<int>(std::lround(std::clamp(strokeA, 0.f, 1.f) * 1000.f));
+	const auto it = cache.find(key);
+	if (it != cache.end()) {
+		return it->second;
+	}
+	ObjectsContext& oc = pdf.GetObjectsContext();
+	const ObjectIDType id = oc.StartNewIndirectObject();
+	DictionaryContext* dict = oc.StartDictionary();
+	dict->WriteKey("Type");
+	dict->WriteNameValue("ExtGState");
+	dict->WriteKey("ca");
+	dict->WriteDoubleValue(static_cast<double>(std::clamp(fillA, 0.f, 1.f)));
+	dict->WriteKey("CA");
+	dict->WriteDoubleValue(static_cast<double>(std::clamp(strokeA, 0.f, 1.f)));
+	oc.EndDictionary(dict);
+	oc.EndIndirectObject();
+	cache.emplace(key, id);
+	return id;
+}
+
+void applyOpacity(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, float fillA,
+				  float strokeA, OpacityCache& overs) {
+	if (!cxt || !page) {
+		return;
+	}
+	const float fa = std::clamp(fillA, 0.f, 1.f);
+	const float sa = std::clamp(strokeA, 0.f, 1.f);
+	if (fa >= 0.999f && sa >= 0.999f) {
+		return;
+	}
+	// X-1a refuses vector opacity before write; live ca/CA for everything else (X-4 / POD).
+	if (gForceDeviceCmyk) {
+		return;
+	}
+	const ObjectIDType id = ensureOpacity(pdf, fa, sa, overs);
+	cxt->gs(page->GetResourcesDictionary().AddExtGStateMapping(id));
+}
+
 void applySlot(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ColorSlot& slot,
 			   bool stroke, SeparationCache& cache) {
 	if (!slot.on) {
@@ -709,13 +885,16 @@ void applySlot(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const Col
 }
 
 void applyStyle(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ResolvedStyle& style,
-				double widthScale, SeparationCache& seps, OverprintCache& overs) {
+				double widthScale, SeparationCache& seps, OverprintCache& overs,
+				OpacityCache& opacities) {
 	const bool opFill = style.fill.on && style.fill.overprintFill;
 	const bool opStroke = style.stroke.on && style.stroke.overprintStroke;
 	if (opFill || opStroke) {
 		const ObjectIDType id = ensureOverprint(pdf, opFill, opStroke, overs);
 		cxt->gs(page->GetResourcesDictionary().AddExtGStateMapping(id));
 	}
+	applyOpacity(cxt, page, pdf, style.fill.on ? style.fill.a : 1.f,
+				 style.stroke.on ? style.stroke.a : 1.f, opacities);
 	applySlot(cxt, page, pdf, style.fill, false, seps);
 	if (style.stroke.on) {
 		applySlot(cxt, page, pdf, style.stroke, true, seps);
@@ -753,12 +932,12 @@ double widthScale(const glm::mat4& m, double k) {
 
 void emitPath(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ecs::CPath& path,
 			  const glm::mat4& m, const PageMap& map, const ResolvedStyle* style,
-			  SeparationCache& seps, OverprintCache& overs) {
+			  SeparationCache& seps, OverprintCache& overs, OpacityCache& opacities) {
 	if (path.empty()) {
 		return;
 	}
 	if (style) {
-		applyStyle(cxt, page, pdf, *style, widthScale(m, map.k), seps, overs);
+		applyStyle(cxt, page, pdf, *style, widthScale(m, map.k), seps, overs, opacities);
 	}
 	glm::dvec2 last{0, 0};
 	bool have = false;
@@ -818,8 +997,8 @@ void emitPath(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ecs:
 
 void emitRect(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ecs::CRectangle& r,
 			  const glm::mat4& m, const PageMap& map, const ResolvedStyle& style,
-			  SeparationCache& seps, OverprintCache& overs) {
-	applyStyle(cxt, page, pdf, style, widthScale(m, map.k), seps, overs);
+			  SeparationCache& seps, OverprintCache& overs, OpacityCache& opacities) {
+	applyStyle(cxt, page, pdf, style, widthScale(m, map.k), seps, overs, opacities);
 	const auto a = map.toPdf(xform(m, r.x, r.y));
 	const auto b = map.toPdf(xform(m, r.x + r.width, r.y));
 	const auto c = map.toPdf(xform(m, r.x + r.width, r.y + r.height));
@@ -834,8 +1013,8 @@ void emitRect(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ecs:
 
 void emitEllipse(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ecs::CEllipse& e,
 				 const glm::mat4& m, const PageMap& map, const ResolvedStyle& style,
-				 SeparationCache& seps, OverprintCache& overs) {
-	applyStyle(cxt, page, pdf, style, widthScale(m, map.k), seps, overs);
+				 SeparationCache& seps, OverprintCache& overs, OpacityCache& opacities) {
+	applyStyle(cxt, page, pdf, style, widthScale(m, map.k), seps, overs, opacities);
 	const float cx = e.cx;
 	const float cy = e.cy;
 	const float rx = e.rx;
@@ -860,11 +1039,11 @@ void emitEllipse(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const e
 
 void emitLine(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ecs::CLine& line,
 			  const glm::mat4& m, const PageMap& map, const ResolvedStyle& style,
-			  SeparationCache& seps, OverprintCache& overs) {
+			  SeparationCache& seps, OverprintCache& overs, OpacityCache& opacities) {
 	ResolvedStyle stroke = style;
 	stroke.fill.on = false;
 	stroke.stroke.on = true;
-	applyStyle(cxt, page, pdf, stroke, widthScale(m, map.k), seps, overs);
+	applyStyle(cxt, page, pdf, stroke, widthScale(m, map.k), seps, overs, opacities);
 	const auto a = map.toPdf(xform(m, line.x1, line.y1));
 	const auto b = map.toPdf(xform(m, line.x2, line.y2));
 	cxt->m(a.x, a.y);
@@ -901,10 +1080,9 @@ struct FaceCache {
 #endif
 
 std::string documentPacketRoot(MEcs& ecs) {
-	for (auto entity : ecs.view<ecs::CProject>()) {
-		const auto& project = ecs.getComponent<ecs::CProject>(entity);
-		if (!project.path.empty()) {
-			return std::filesystem::path(project.path).parent_path().string();
+	if (const ecs::CProject* project = project::documentProject(ecs.registry())) {
+		if (!project->path.empty()) {
+			return std::filesystem::path(project->path).parent_path().string();
 		}
 	}
 	return {};
@@ -943,8 +1121,8 @@ void emitImage(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, MEcs& ecs
 		return;
 	}
 
-	const bool alreadyCmykJpeg = jpegIsDeviceCmyk(pdf, path);
-	const bool rewriteColour = (gForceDeviceCmyk || gTagUntaggedRgb) && !alreadyCmykJpeg;
+	const bool alreadyCmyk = imageIsDeviceCmyk(pdf, path);
+	const bool rewriteColour = (gForceDeviceCmyk || gTagUntaggedRgb) && !alreadyCmyk;
 
 	double dimW = 0.0;
 	double dimH = 0.0;
@@ -1046,15 +1224,21 @@ void emitImage(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, MEcs& ecs
 	}
 
 	if (imageId != 0 && page) {
-		drawImageXObject(cxt, page, imageId, cBl.x, cBl.y, destW, destH);
+		drawImageXObject(cxt, page, imageId, cBl, cBr, cTl);
 	} else {
+		// DrawImage places a form whose user space is the pixel size (one point
+		// per pixel). Scale that form onto the page rectangle. The page size
+		// alone would multiply by the pixel count and the clip would show a
+		// few samples blown up.
 		AbstractContentContext::ImageOptions opt;
-		opt.transformationMethod = AbstractContentContext::eFit;
-		opt.boundingBoxWidth = destW;
-		opt.boundingBoxHeight = destH;
-		opt.fitProportional = false;
-		opt.fitPolicy = AbstractContentContext::eAlways;
-		if (cxt->DrawImage(cBl.x, cBl.y, path, opt) != PDFHummus::eSuccess) {
+		opt.transformationMethod = AbstractContentContext::eMatrix;
+		opt.matrix[0] = (cBr.x - cBl.x) / dimW;
+		opt.matrix[1] = (cBr.y - cBl.y) / dimW;
+		opt.matrix[2] = (cTl.x - cBl.x) / dimH;
+		opt.matrix[3] = (cTl.y - cBl.y) / dimH;
+		opt.matrix[4] = cBl.x;
+		opt.matrix[5] = cBl.y;
+		if (cxt->DrawImage(0.0, 0.0, path, opt) != PDFHummus::eSuccess) {
 			spdlog::warn("[rigPdfWrite] DrawImage failed path='{}'", path);
 		}
 	}
@@ -1062,6 +1246,9 @@ void emitImage(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, MEcs& ecs
 		cxt->Q();
 	}
 }
+
+// Filled for the duration of emitText so outline paint can share OpacityCache.
+thread_local OpacityCache* gActiveOpacities = nullptr;
 
 #if RIGPDF_HAS_VARFONT
 bool emitTextOutlines(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, MEcs& ecs,
@@ -1083,6 +1270,9 @@ bool emitTextOutlines(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, ME
 	const float scale = text.fontSize / upm;
 	const float asc = faceAscenderPx(face, text.fontSize);
 	const ColorSlot ink = textFillSlot(ecs, entity, text);
+	if (gActiveOpacities) {
+		applyOpacity(cxt, page, pdf, ink.a, ink.a, *gActiveOpacities);
+	}
 	applySlot(cxt, page, pdf, ink, false, seps);
 
 	bool any = false;
@@ -1138,7 +1328,7 @@ bool emitTextOutlines(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, ME
 	cxt->f();
 
 	if (text.underline || text.strikeThrough) {
-		const auto p0 = map.toPdf(xform(m, 0.f, 0.f));
+		const PdfBasis basis = pageBasis(m, map);
 		const double size = static_cast<double>(text.fontSize) * map.k;
 		double advance =
 			static_cast<double>(VarFont::CalcTextWidth(face, text.fontSize, text.text.c_str())) *
@@ -1149,27 +1339,95 @@ bool emitTextOutlines(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, ME
 		}
 		const double thick = std::max(0.4, size * 0.06);
 		applySlot(cxt, page, pdf, ink, true, seps);
-		cxt->w(thick);
-		cxt->J(0);
-		auto strokeAt = [&](double y) {
-			cxt->m(p0.x, y);
-			cxt->l(p0.x + advance, y);
-			cxt->S();
-		};
 		if (text.underline) {
-			strokeAt(p0.y - size * 0.12);
+			strokeAlongBasis(cxt, basis, advance, -size * 0.12, thick);
 		}
 		if (text.strikeThrough) {
-			strokeAt(p0.y + size * 0.28);
+			strokeAlongBasis(cxt, basis, advance, size * 0.28, thick);
 		}
 	}
 	return true;
 }
 #endif
 
+entt::entity textClipFrame(MEcs& ecs, entt::entity entity, entt::entity page) {
+	if (ecs.hasComponent<layout::CLayoutBake>(entity)) {
+		const auto frame = ecs.getComponent<layout::CLayoutBake>(entity).frame;
+		if (frame != entt::null && ecs.registry().valid(frame) &&
+			ecs.hasComponent<ecs::CRectangle>(frame) && onPage(ecs, frame, page)) {
+			return frame;
+		}
+	}
+	float tx = 0.f;
+	float ty = 0.f;
+	if (ecs.hasComponent<ecs::CTransform>(entity)) {
+		const auto& xf = ecs.getComponent<ecs::CTransform>(entity);
+		tx = xf.position.x;
+		ty = xf.position.y;
+	}
+	entt::entity best = entt::null;
+	float bestD = 1e30f;
+	for (auto e : ecs.view<ecs::CTextFrame, ecs::CRectangle>()) {
+		if (!onPage(ecs, e, page)) {
+			continue;
+		}
+		float x = 0.f, y = 0.f, w = 0.f, h = 0.f;
+		if (!itemPageFootprint(ecs, e, x, y, w, h)) {
+			continue;
+		}
+		const float cx = x + w * 0.5f;
+		const float cy = y + h * 0.5f;
+		const float d = std::hypot(tx - cx, ty - cy);
+		const bool inside =
+			tx >= x - 1.f && tx <= x + w + 1.f && ty >= y - 1.f && ty <= y + h + 1.f;
+		if (inside && d < bestD) {
+			bestD = d;
+			best = e;
+		}
+	}
+	return best;
+}
+
+bool pushTextFrameClip(PageContentContext* cxt, MEcs& ecs, entt::entity frame, entt::entity page,
+					   const PageMap& map) {
+	if (!cxt || frame == entt::null || !ecs.hasComponent<ecs::CRectangle>(frame)) {
+		return false;
+	}
+	const auto& rect = ecs.getComponent<ecs::CRectangle>(frame);
+	float insetL = 0.f, insetT = 0.f, insetR = 0.f, insetB = 0.f;
+	if (ecs.hasComponent<ecs::CTextFrame>(frame)) {
+		const auto& tf = ecs.getComponent<ecs::CTextFrame>(frame);
+		insetL = tf.insetLeft;
+		insetT = tf.insetTop;
+		insetR = tf.insetRight;
+		insetB = tf.insetBottom;
+	}
+	const float x0 = rect.x + insetL;
+	const float y0 = rect.y + insetT;
+	const float x1 = rect.x + rect.width - insetR;
+	const float y1 = rect.y + rect.height - insetB;
+	if (!(x1 > x0 + 1e-4f) || !(y1 > y0 + 1e-4f)) {
+		return false;
+	}
+	const glm::mat4 fm = pageLocalMatrix(ecs, frame, page);
+	const auto a = map.toPdf(xform(fm, x0, y0));
+	const auto b = map.toPdf(xform(fm, x1, y0));
+	const auto c = map.toPdf(xform(fm, x1, y1));
+	const auto d = map.toPdf(xform(fm, x0, y1));
+	cxt->q();
+	cxt->m(a.x, a.y);
+	cxt->l(b.x, b.y);
+	cxt->l(c.x, c.y);
+	cxt->l(d.x, d.y);
+	cxt->h();
+	cxt->W();
+	cxt->n();
+	return true;
+}
+
 void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 			  entt::entity entity, const ecs::CText& text, const glm::mat4& m, const PageMap& map,
-			  SeparationCache& seps
+			  SeparationCache& seps, OpacityCache& opacities, entt::entity parentPage
 #if RIGPDF_HAS_VARFONT
 			  ,
 			  FaceCache& faces
@@ -1198,12 +1456,21 @@ void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 		fontPath = ref.path;
 	}
 
+	OpacityCache* prevOp = gActiveOpacities;
+	gActiveOpacities = &opacities;
+	const entt::entity clipFrame = textClipFrame(ecs, entity, parentPage);
+	const bool clipped = pushTextFrameClip(cxt, ecs, clipFrame, parentPage, map);
+
 #if RIGPDF_HAS_VARFONT
 	// Axes / tracking / features leave the file-on-disk instance: paint the
 	// FreeType outlines so paper matches the screen morph. Selectable Tj stays
 	// for plain runs that use the default instance.
 	if (auto* face = faces.get(fontPath); face && needsOutlineEmit(face, text)) {
 		if (emitTextOutlines(cxt, page, pdf, ecs, entity, text, m, map, seps, faces, fontPath)) {
+			if (clipped) {
+				cxt->Q();
+			}
+			gActiveOpacities = prevOp;
 			return;
 		}
 		spdlog::warn("[rigPdfWrite] outline emit failed for '{}'; falling back to embedded font",
@@ -1214,19 +1481,24 @@ void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 	PDFUsedFont* font = pdf.GetFontForFile(fontPath);
 	if (!font) {
 		spdlog::warn("[rigPdfWrite] font not loaded path='{}'", fontPath);
+		if (clipped) {
+			cxt->Q();
+		}
+		gActiveOpacities = prevOp;
 		return;
 	}
 	// Page-unit size to PDF points via map.k (same as path geometry).
 	// Tj(string) keeps PDFHummus's UTF-8 to glyph mapping (same as WriteText);
 	// writing the text object by hand lets applySlot set the exact ink -
 	// cmyk / spot separation from a CPaintFill instead of WriteText's RGB.
-	const auto p = map.toPdf(xform(m, 0.f, 0.f));
+	const PdfBasis basis = pageBasis(m, map);
 	const double size = static_cast<double>(text.fontSize) * map.k;
 	const ColorSlot ink = textFillSlot(ecs, entity, text);
 	cxt->BT();
+	applyOpacity(cxt, page, pdf, ink.a, ink.a, opacities);
 	applySlot(cxt, page, pdf, ink, false, seps);
 	cxt->Tf(font, size);
-	cxt->Tm(1.0, 0.0, 0.0, 1.0, p.x, p.y);
+	cxt->Tm(basis.a, basis.b, basis.c, basis.d, basis.e, basis.f);
 	cxt->Tj(text.text);
 	cxt->ET();
 	if (text.underline || text.strikeThrough) {
@@ -1248,49 +1520,45 @@ void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 		}
 		const double thick = std::max(0.4, size * 0.06);
 		applySlot(cxt, page, pdf, ink, true, seps);
-		cxt->w(thick);
-		cxt->J(0);
-		auto strokeAt = [&](double y) {
-			cxt->m(p.x, y);
-			cxt->l(p.x + advance, y);
-			cxt->S();
-		};
 		if (text.underline) {
-			strokeAt(p.y - size * 0.12);
+			strokeAlongBasis(cxt, basis, advance, -size * 0.12, thick);
 		}
 		if (text.strikeThrough) {
-			strokeAt(p.y + size * 0.28);
+			strokeAlongBasis(cxt, basis, advance, size * 0.28, thick);
 		}
 	}
+	if (clipped) {
+		cxt->Q();
+	}
+	gActiveOpacities = prevOp;
 }
 
 void writeInfo(PDFWriter& pdf, MEcs& ecs) {
-	auto view = ecs.view<ecs::CProject>();
 	InfoDictionary& info = pdf.GetDocumentContext().GetTrailerInformation().GetInfo();
 	info.Producer = PDFTextString("rigPdfWrite");
 	info.Creator = PDFTextString("RigKit");
-	for (auto entity : view) {
-		const auto& project = view.get<ecs::CProject>(entity);
-		if (!project.title.empty()) {
-			info.Title = PDFTextString(project.title);
-		}
-		if (!project.author.empty()) {
-			info.Author = PDFTextString(project.author);
-		}
-		const std::string space =
-			project.colorSpace.empty() ? std::string("srgb") : project.colorSpace;
-		info.Keywords = PDFTextString(std::string("colorSpace=") + space);
-		if (project.trapped == "true") {
-			info.Trapped = EInfoTrappedTrue;
-		} else if (project.trapped == "false") {
-			info.Trapped = EInfoTrappedFalse;
-		} else {
-			info.Trapped = EInfoTrappedUnknown;
-		}
-		if (!project.pdfX.empty()) {
-			info.AddAdditionalInfoEntry("GTS_PDFXVersion", PDFTextString(project.pdfX));
-		}
-		break;
+	const ecs::CProject* project = project::documentProject(ecs.registry());
+	if (!project) {
+		return;
+	}
+	if (!project->title.empty()) {
+		info.Title = PDFTextString(project->title);
+	}
+	if (!project->author.empty()) {
+		info.Author = PDFTextString(project->author);
+	}
+	const std::string space =
+		project->colorSpace.empty() ? std::string("srgb") : project->colorSpace;
+	info.Keywords = PDFTextString(std::string("colorSpace=") + space);
+	if (project->trapped == "true") {
+		info.Trapped = EInfoTrappedTrue;
+	} else if (project->trapped == "false") {
+		info.Trapped = EInfoTrappedFalse;
+	} else {
+		info.Trapped = EInfoTrappedUnknown;
+	}
+	if (!project->pdfX.empty()) {
+		info.AddAdditionalInfoEntry("GTS_PDFXVersion", PDFTextString(project->pdfX));
 	}
 }
 
@@ -1488,18 +1756,12 @@ ObjectIDType writeOutputIntent(PDFWriter& pdf, const ecs::CProject& project) {
 }
 
 void attachCatalogExtras(PDFWriter& pdf, MEcs& ecs, CatalogExtender& extender) {
-	ecs::CProject project;
-	bool have = false;
-	for (auto entity : ecs.view<ecs::CProject>()) {
-		project = ecs.getComponent<ecs::CProject>(entity);
-		have = true;
-		break;
-	}
-	if (!have) {
+	const ecs::CProject* project = project::documentProject(ecs.registry());
+	if (!project) {
 		return;
 	}
-	extender.metaId = writeMetadataStream(pdf, buildXmpPacket(project));
-	extender.outputIntentId = writeOutputIntent(pdf, project);
+	extender.metaId = writeMetadataStream(pdf, buildXmpPacket(*project));
+	extender.outputIntentId = writeOutputIntent(pdf, *project);
 	pdf.GetDocumentContext().AddDocumentContextExtender(&extender);
 }
 
@@ -1551,28 +1813,26 @@ void applyExportToProject(MEcs& ecs, const PdfExportOptions& opts) {
 		opts.untaggedRgbProfile.empty() && opts.renderingIntent.empty()) {
 		return;
 	}
-	for (auto e : ecs.view<ecs::CProject>()) {
-		auto& p = ecs.getComponent<ecs::CProject>(e);
+	if (ecs::CProject* p = project::documentProject(ecs.registry())) {
 		if (!opts.pdfX.empty()) {
-			p.pdfX = opts.pdfX;
+			p->pdfX = opts.pdfX;
 			// POD / PDF/X: unknown trapping is not claimed.
-			if (p.trapped.empty() || p.trapped == "unknown") {
-				p.trapped = "false";
+			if (p->trapped.empty() || p->trapped == "unknown") {
+				p->trapped = "false";
 			}
 		}
 		if (!opts.outputCondition.empty()) {
-			p.outputCondition = opts.outputCondition;
+			p->outputCondition = opts.outputCondition;
 		}
 		if (!opts.outputProfile.empty()) {
-			p.outputProfile = opts.outputProfile;
+			p->outputProfile = opts.outputProfile;
 		}
 		if (!opts.untaggedRgbProfile.empty()) {
-			p.untaggedRgbProfile = opts.untaggedRgbProfile;
+			p->untaggedRgbProfile = opts.untaggedRgbProfile;
 		}
 		if (!opts.renderingIntent.empty()) {
-			p.renderingIntent = opts.renderingIntent;
+			p->renderingIntent = opts.renderingIntent;
 		}
-		break;
 	}
 }
 
@@ -1922,6 +2182,7 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 	attachCatalogExtras(pdfWriter, ecs, catalogExtender);
 	SeparationCache separations;
 	OverprintCache overprints;
+	OpacityCache opacities;
 #if RIGPDF_HAS_VARFONT
 	FaceCache faces;
 #endif
@@ -1959,8 +2220,8 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 		if (!page.unit.empty()) {
 			return page.unit;
 		}
-		for (auto p : ecs.view<ecs::CProject>()) {
-			return ecs.getComponent<ecs::CProject>(p).defaultUnit;
+		if (const ecs::CProject* doc = project::documentProject(ecs.registry())) {
+			return doc->defaultUnit;
 		}
 		return std::string("in");
 	};
@@ -1973,33 +2234,32 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 
 		if (ecs.hasComponent<ecs::CPath>(entity) && hasPaint) {
 			emitPath(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CPath>(entity), m, map, &style,
-					 separations, overprints);
+					 separations, overprints, opacities);
 		}
 		if (ecs.hasComponent<ecs::CRectangle>(entity) && hasPaint) {
 			emitRect(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CRectangle>(entity), m, map,
-					 style, separations, overprints);
+					 style, separations, overprints, opacities);
 		}
 		if (ecs.hasComponent<ecs::CEllipse>(entity) && hasPaint) {
 			emitEllipse(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CEllipse>(entity), m, map,
-						style, separations, overprints);
+						style, separations, overprints, opacities);
 		}
 		if (ecs.hasComponent<ecs::CLine>(entity) && hasPaint) {
 			emitLine(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CLine>(entity), m, map, style,
-					 separations, overprints);
+					 separations, overprints, opacities);
 		}
 		if (!isText && isImageFrame(ecs, entity)) {
 			emitImage(cxt, pdfPage, pdfWriter, ecs, entity, m, map);
 		}
 		if (isText) {
 			emitText(pdfWriter, cxt, pdfPage, ecs, entity, ecs.getComponent<ecs::CText>(entity), m,
-					 map, separations
+					 map, separations, opacities, parentPage
 #if RIGPDF_HAS_VARFONT
 					 ,
 					 faces
 #endif
 			);
 		}
-		(void)parentPage;
 	};
 
 	auto emitPageContent = [&](PageContentContext* cxt, PDFPage* pdfPage, entt::entity pageEntity,
