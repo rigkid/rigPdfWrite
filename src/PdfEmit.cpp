@@ -22,6 +22,7 @@
 #include "Image.h"
 #include "LayoutCompose.h"
 #include "LayoutLayers.h"
+#include "LayoutOps.h"
 #include "Rigz.h"
 
 #include "AbstractContentContext.h"
@@ -127,122 +128,6 @@ bool onPage(MEcs& ecs, entt::entity entity, entt::entity page) {
 		cur = ecs.getComponent<ecs::CRelationship>(cur).parent;
 	}
 	return false;
-}
-
-bool documentFacingOn(MEcs& ecs) {
-	for (auto e : ecs.view<ecs::CLayoutFacing>()) {
-		return ecs.getComponent<ecs::CLayoutFacing>(e).enabled;
-	}
-	return false;
-}
-
-std::vector<entt::entity> documentPagesSorted(MEcs& ecs) {
-	std::vector<entt::entity> pages;
-	for (auto e : ecs.view<ecs::CPage>()) {
-		if (ecs.getComponent<ecs::CPage>(e).index < 0) {
-			continue;
-		}
-		pages.push_back(e);
-	}
-	std::sort(pages.begin(), pages.end(), [&](entt::entity a, entt::entity b) {
-		return ecs.getComponent<ecs::CPage>(a).index < ecs.getComponent<ecs::CPage>(b).index;
-	});
-	return pages;
-}
-
-/** Default recto-first spread containing @p page (pairs; length may be 1+). */
-std::vector<entt::entity> spreadPagesForEmit(MEcs& ecs, entt::entity page) {
-	std::vector<entt::entity> out;
-	if (page == entt::null || !ecs.hasComponent<ecs::CPage>(page) || !documentFacingOn(ecs)) {
-		if (page != entt::null) {
-			out.push_back(page);
-		}
-		return out;
-	}
-	auto pages = documentPagesSorted(ecs);
-	int idx = -1;
-	for (int i = 0; i < static_cast<int>(pages.size()); ++i) {
-		if (pages[static_cast<size_t>(i)] == page) {
-			idx = i;
-			break;
-		}
-	}
-	if (idx < 0) {
-		out.push_back(page);
-		return out;
-	}
-	bool allPages = false;
-	for (auto e : ecs.view<ecs::CLayoutFacing>()) {
-		allPages = ecs.getComponent<ecs::CLayoutFacing>(e).allPagesSpread;
-		break;
-	}
-	if (allPages) {
-		return pages;
-	}
-	if (idx == 0) {
-		out.push_back(pages[0]);
-		return out;
-	}
-	const int left = idx - ((idx - 1) & 1);
-	out.push_back(pages[static_cast<size_t>(left)]);
-	if (left + 1 < static_cast<int>(pages.size())) {
-		out.push_back(pages[static_cast<size_t>(left + 1)]);
-	}
-	return out;
-}
-
-float spreadOffsetX(MEcs& ecs, const std::vector<entt::entity>& spread, entt::entity page) {
-	float x = 0.f;
-	for (auto e : spread) {
-		if (e == page) {
-			return x;
-		}
-		if (e != entt::null && ecs.hasComponent<ecs::CPage>(e)) {
-			x += ecs.getComponent<ecs::CPage>(e).width;
-		}
-	}
-	return 0.f;
-}
-
-bool itemPageFootprint(MEcs& ecs, entt::entity e, float& x, float& y, float& w, float& h) {
-	if (!ecs.hasComponent<ecs::CRectangle>(e)) {
-		return false;
-	}
-	const auto& rect = ecs.getComponent<ecs::CRectangle>(e);
-	w = rect.width;
-	h = rect.height;
-	x = rect.x;
-	y = rect.y;
-	if (ecs.hasComponent<ecs::CTransform>(e)) {
-		const auto& xf = ecs.getComponent<ecs::CTransform>(e);
-		if (rect.x == 0.f && rect.y == 0.f) {
-			x = xf.position.x;
-			y = xf.position.y;
-		} else {
-			x = xf.position.x + rect.x;
-			y = xf.position.y + rect.y;
-		}
-	}
-	return w > 0.f && h > 0.f;
-}
-
-/** True when @p item on @p parent intersects @p target trim+bleed in spread space. */
-bool footprintCrossesPage(MEcs& ecs, entt::entity item, entt::entity parent, entt::entity target,
-						  const std::vector<entt::entity>& spread) {
-	if (parent == target || !ecs.hasComponent<ecs::CPage>(target)) {
-		return false;
-	}
-	float ix = 0.f, iy = 0.f, iw = 0.f, ih = 0.f;
-	if (!itemPageFootprint(ecs, item, ix, iy, iw, ih)) {
-		return false;
-	}
-	const auto& sheet = ecs.getComponent<ecs::CPage>(target);
-	const float shift = spreadOffsetX(ecs, spread, target) - spreadOffsetX(ecs, spread, parent);
-	const float a0 = shift - sheet.bleedLeft;
-	const float a1 = shift + sheet.width + sheet.bleedRight;
-	const float b0 = -sheet.bleedTop;
-	const float b1 = sheet.height + sheet.bleedBottom;
-	return ix < a1 && ix + iw > a0 && iy < b1 && iy + ih > b0;
 }
 
 glm::mat4 shiftPageMatrix(float dx) {
@@ -1372,7 +1257,7 @@ entt::entity textClipFrame(MEcs& ecs, entt::entity entity, entt::entity page) {
 			continue;
 		}
 		float x = 0.f, y = 0.f, w = 0.f, h = 0.f;
-		if (!itemPageFootprint(ecs, e, x, y, w, h)) {
+		if (!layout::itemFootprint(ecs, e, x, y, w, h)) {
 			continue;
 		}
 		const float cx = x + w * 0.5f;
@@ -2038,26 +1923,10 @@ void collectFontProblems(MEcs& ecs, const std::vector<entt::entity>& pages,
 						 const PdfExportOptions& opts, std::vector<PdfWriteProblem>& out) {
 	for (auto pageEntity : pages) {
 		const int pageIndex = ecs.getComponent<ecs::CPage>(pageEntity).index;
-		const auto spread = spreadPagesForEmit(ecs, pageEntity);
-		for (auto entity : ecs.getAllEntities()) {
+		for (const auto& paint : layout::spreadPaintsForPage(ecs, pageEntity, false)) {
+			const auto entity = paint.entity;
 			if (hidden(ecs, entity) || omittedByLayerTag(ecs, entity, opts) ||
 				!ecs.hasComponent<ecs::CText>(entity)) {
-				continue;
-			}
-			bool onThis = onPage(ecs, entity, pageEntity);
-			if (!onThis) {
-				for (auto neighbour : spread) {
-					if (neighbour == pageEntity) {
-						continue;
-					}
-					if (onPage(ecs, entity, neighbour) &&
-						footprintCrossesPage(ecs, entity, neighbour, pageEntity, spread)) {
-						onThis = true;
-						break;
-					}
-				}
-			}
-			if (!onThis) {
 				continue;
 			}
 			const auto& text = ecs.getComponent<ecs::CText>(entity);
@@ -2187,33 +2056,6 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 	FaceCache faces;
 #endif
 
-	auto all = ecs.getAllEntities();
-	// Same stacking the page reader uses: document layer, then CLayer.order.
-	auto layerOrderOf = [&](entt::entity e) {
-		if (ecs.hasComponent<ecs::CLayerRef>(e)) {
-			const auto layer = ecs.getComponent<ecs::CLayerRef>(e).layer;
-			if (layer != entt::null && ecs.registry().valid(layer) &&
-				ecs.hasComponent<ecs::CDocumentLayer>(layer)) {
-				return ecs.getComponent<ecs::CDocumentLayer>(layer).order;
-			}
-		}
-		return 0;
-	};
-	std::sort(all.begin(), all.end(), [&](entt::entity a, entt::entity b) {
-		const int da = layerOrderOf(a);
-		const int db = layerOrderOf(b);
-		if (da != db) {
-			return da < db;
-		}
-		const int oa =
-			ecs.hasComponent<ecs::CLayer>(a) ? ecs.getComponent<ecs::CLayer>(a).order : 0;
-		const int ob =
-			ecs.hasComponent<ecs::CLayer>(b) ? ecs.getComponent<ecs::CLayer>(b).order : 0;
-		if (oa != ob) {
-			return oa < ob;
-		}
-		return static_cast<uint32_t>(a) < static_cast<uint32_t>(b);
-	});
 	const auto sheets = buildSheets(pages, opts.spreads);
 
 	auto resolveUnit = [&](const ecs::CPage& page) {
@@ -2264,52 +2106,44 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 
 	auto emitPageContent = [&](PageContentContext* cxt, PDFPage* pdfPage, entt::entity pageEntity,
 							   const PageMap& map, bool spanningNeighbours) {
-		if (pageEntity == entt::null) {
+		if (pageEntity == entt::null || !ecs.hasComponent<ecs::CPage>(pageEntity)) {
 			return;
 		}
-		for (auto entity : all) {
-			if (entity == pageEntity || hidden(ecs, entity) ||
-				omittedByLayerTag(ecs, entity, opts) || !onPage(ecs, entity, pageEntity)) {
+		// Same paint list the page reader walks (LayoutOps::spreadPaintsForPage).
+		struct Paint {
+			entt::entity entity = entt::null;
+			entt::entity parent = entt::null;
+			glm::mat4 matrix{1.f};
+		};
+		std::vector<Paint> paints;
+		const auto walk =
+			spanningNeighbours ? layout::spreadPaintsForPage(ecs, pageEntity, false) : [&]() {
+				std::vector<layout::SpreadPaintItem> own;
+				for (auto e : layout::pageLayerStack(ecs, pageEntity, false)) {
+					own.push_back({e, pageEntity, 0.f});
+				}
+				return own;
+			}();
+		for (const auto& item : walk) {
+			if (item.entity == pageEntity || item.entity == item.parent ||
+				hidden(ecs, item.entity) || omittedByLayerTag(ecs, item.entity, opts)) {
 				continue;
 			}
-			emitOneItem(cxt, pdfPage, entity, pageEntity, pageLocalMatrix(ecs, entity, pageEntity),
-						map);
+			glm::mat4 m = pageLocalMatrix(ecs, item.entity, item.parent);
+			if (item.shiftX != 0.f) {
+				m = shiftPageMatrix(item.shiftX) * m;
+			}
+			paints.push_back({item.entity, item.parent, m});
 		}
-		// Per-page POD sheets: also paint geometry from other leaves of the same
-		// spread whose footprint crosses this trim+bleed (RigWorks facing rule).
-		if (!spanningNeighbours || !ecs.hasComponent<ecs::CPage>(pageEntity)) {
-			return;
-		}
-		const auto spread = spreadPagesForEmit(ecs, pageEntity);
-		if (spread.size() < 2) {
+		if (paints.empty()) {
 			return;
 		}
 		const auto& sheet = ecs.getComponent<ecs::CPage>(pageEntity);
-		bool clipped = false;
-		for (auto neighbour : spread) {
-			if (neighbour == pageEntity || neighbour == entt::null) {
-				continue;
-			}
-			const float shift =
-				spreadOffsetX(ecs, spread, pageEntity) - spreadOffsetX(ecs, spread, neighbour);
-			for (auto entity : all) {
-				if (entity == neighbour || hidden(ecs, entity) ||
-					omittedByLayerTag(ecs, entity, opts) || !onPage(ecs, entity, neighbour) ||
-					!footprintCrossesPage(ecs, entity, neighbour, pageEntity, spread)) {
-					continue;
-				}
-				if (!clipped) {
-					clipToPageBleed(cxt, map, sheet);
-					clipped = true;
-				}
-				const glm::mat4 m =
-					shiftPageMatrix(shift) * pageLocalMatrix(ecs, entity, neighbour);
-				emitOneItem(cxt, pdfPage, entity, neighbour, m, map);
-			}
+		clipToPageBleed(cxt, map, sheet);
+		for (const auto& paint : paints) {
+			emitOneItem(cxt, pdfPage, paint.entity, paint.parent, paint.matrix, map);
 		}
-		if (clipped) {
-			cxt->Q();
-		}
+		cxt->Q();
 	};
 
 	for (const auto& sheet : sheets) {
@@ -2364,8 +2198,10 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 					{"page_context", "StartPageContentContext failed", {}, -1});
 				return result;
 			}
-			emitPageContent(cxt, pdfPage, sheet.left, leftMap, false);
-			emitPageContent(cxt, pdfPage, sheet.right, rightMap, false);
+			// Same clip-and-borrow path as POD singles: without the borrow,
+			// bleed clip would delete the right half of a verso-parented frame.
+			emitPageContent(cxt, pdfPage, sheet.left, leftMap, true);
+			emitPageContent(cxt, pdfPage, sheet.right, rightMap, true);
 			if (opts.cropMarks) {
 				const double spineX = map.trimLeft + leftMap.trimW;
 				markStroke(cxt, spineX, map.trimBottom - 8.0, spineX, map.trimBottom, 0.2);

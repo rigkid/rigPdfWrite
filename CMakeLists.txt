@@ -108,6 +108,20 @@ endif()
 if(TARGET rigLayoutComponent)
 	target_link_libraries(${PACK_NAME} PUBLIC rigLayoutComponent)
 endif()
+# Shared spread paint list / footprint walk (LayoutOps) — same walker as the reader.
+if(NOT TARGET rigLayout)
+	if(DEFINED RIGKIT_ROOT AND NOT RIGKIT_ROOT STREQUAL "")
+		set(_dep "${RIGKIT_ROOT}/packs/rigLayout")
+	else()
+		set(_dep "${CMAKE_SOURCE_DIR}/packs/rigLayout")
+	endif()
+	if(EXISTS "${_dep}/CMakeLists.txt")
+		add_subdirectory("${_dep}" "${CMAKE_BINARY_DIR}/packs/rigLayout")
+	endif()
+endif()
+if(TARGET rigLayout)
+	target_link_libraries(${PACK_NAME} PUBLIC rigLayout)
+endif()
 if(TARGET PDFHummus::PDFWriter)
 	target_link_libraries(${PACK_NAME} PRIVATE PDFHummus::PDFWriter)
 elseif(TARGET PDFWriter)
@@ -118,11 +132,6 @@ endif()
 target_include_directories(${PACK_NAME} PUBLIC
 	$<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/src>
 )
-# CLayoutBake POD only (no link to rigLayout) — text-frame clip for baked runs.
-if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../rigLayout/src/LayoutCompose.h")
-	target_include_directories(${PACK_NAME} PRIVATE
-		"${CMAKE_CURRENT_LIST_DIR}/../rigLayout/src")
-endif()
 
 if(RIGPDF_HAS_VARFONT)
 	set(_rigComponent_src "${CMAKE_CURRENT_LIST_DIR}/../rigComponent/src")

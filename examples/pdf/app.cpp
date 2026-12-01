@@ -10,10 +10,12 @@
 #include "packs/rigSystems/src/rigSystems.h"
 #include "CAssetRef.h"
 #include "CColor.h"
+#include "CLayer.h"
 #include "CLayout.h"
 #include "CPage.h"
 #include "CProject.h"
 #include "CRectangle.h"
+#include "CRelationship.h"
 #include "CText.h"
 #include "CTransform.h"
 #include "DocumentEnvelope.h"
@@ -355,6 +357,98 @@ void PdfApp::setup() {
 				spdlog::error("pdf --smoke-pdf: missing rotated image cm");
 				std::exit(1);
 			}
+		}
+
+		// Facing spread: verso-parented full-bleed wash (order 10) under recto
+		// type (order 20). Single-page emit must paint type above the borrow
+		// and clip each leaf to its bleed (including the gutter strip).
+		{
+			for (auto e : ecs->getAllEntities()) {
+				if (e != project) {
+					ecs->destroyEntity(e);
+				}
+			}
+			auto facing = ecs->createEntity("facing");
+			rigkit::ecs::CLayoutFacing face;
+			face.enabled = true;
+			face.binding = 0;
+			face.startSide = 2; // verso: pair from the first page
+			ecs->addComponent(facing, face);
+
+			constexpr float kTrim = 254.f;
+			constexpr float kBleed = 3.f;
+			auto makeLeaf = [&](int index, const char* name) {
+				auto leaf = ecs->createEntity(name);
+				rigkit::ecs::CPage sheet;
+				sheet.name = std::to_string(index + 1);
+				sheet.index = index;
+				sheet.unit = "mm";
+				sheet.width = kTrim;
+				sheet.height = kTrim;
+				sheet.bleedTop = kBleed;
+				sheet.bleedRight = kBleed;
+				sheet.bleedBottom = kBleed;
+				sheet.bleedLeft = kBleed;
+				ecs->addComponent(leaf, sheet);
+				return leaf;
+			};
+			const auto verso = makeLeaf(0, "verso");
+			const auto recto = makeLeaf(1, "recto");
+
+			constexpr const char* kArtInk = "0.121 0.343 0.565";
+			constexpr const char* kTypeInk = "0.919 0.171 0.282";
+			auto art = rig::makeRect(*ecs, -kBleed, -kBleed, kTrim * 2.f + kBleed * 2.f,
+									 kTrim + kBleed * 2.f, rig::fill(0.121f, 0.343f, 0.565f),
+									 "spread-art");
+			rig::parentTo(*ecs, art, verso);
+			if (!ecs->hasComponent<rigkit::ecs::CLayer>(art)) {
+				ecs->addComponent(art, rigkit::ecs::CLayer{});
+			}
+			ecs->getComponent<rigkit::ecs::CLayer>(art).order = 10;
+
+			// Recto plate above the art. A paint list that appends borrows last
+			// would cover this with the verso wash.
+			auto plate = rig::makeRect(*ecs, 30.f, 60.f, 80.f, 40.f,
+									   rig::fill(0.919f, 0.171f, 0.282f), "recto-plate");
+			rig::parentTo(*ecs, plate, recto);
+			if (!ecs->hasComponent<rigkit::ecs::CLayer>(plate)) {
+				ecs->addComponent(plate, rigkit::ecs::CLayer{});
+			}
+			ecs->getComponent<rigkit::ecs::CLayer>(plate).order = 20;
+
+			const fs::path spreadOut = fs::path(AppPaths::getDataDir()) / "export" / "spread.pdf";
+			rigkit::pdf::PdfExportOptions spreadOpts;
+			spreadOpts.compressStreams = false;
+			spreadOpts.spreads = false;
+			const auto spreadWritten = pdfPack->writeFile(spreadOut.string(), spreadOpts);
+			if (!spreadWritten.ok) {
+				spdlog::error("pdf --smoke-pdf: spread emit failed");
+				std::exit(1);
+			}
+			std::ifstream sin(spreadOut, std::ios::binary);
+			std::string sbytes((std::istreambuf_iterator<char>(sin)),
+							   std::istreambuf_iterator<char>());
+			if (sbytes.find(kArtInk) == std::string::npos) {
+				spdlog::error("pdf --smoke-pdf: spread art ink missing");
+				std::exit(1);
+			}
+			if (sbytes.find(kTypeInk) == std::string::npos) {
+				spdlog::error("pdf --smoke-pdf: spread type/plate ink missing");
+				std::exit(1);
+			}
+			// Recto page content: art borrow then type/plate. Type ink must
+			// appear after the last art ink on that sheet.
+			const size_t artPos = sbytes.rfind(kArtInk);
+			const size_t typePos = sbytes.rfind(kTypeInk);
+			if (artPos == std::string::npos || typePos == std::string::npos || typePos < artPos) {
+				spdlog::error("pdf --smoke-pdf: recto type painted under spread art");
+				std::exit(1);
+			}
+			if (sbytes.find("/BleedBox") == std::string::npos) {
+				spdlog::error("pdf --smoke-pdf: spread missing BleedBox");
+				std::exit(1);
+			}
+			spdlog::info("pdf --smoke-pdf: spread z-order and bleed ok");
 		}
 		if (auto* win = m_engine->getWindow()) {
 			glfwSetWindowShouldClose(win, GLFW_TRUE);
