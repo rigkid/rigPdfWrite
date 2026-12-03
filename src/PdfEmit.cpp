@@ -2,6 +2,7 @@
 
 #include "ecs/MEcs.h"
 #include "CAssetRef.h"
+#include "CAnchor.h"
 #include "CColor.h"
 #include "CDrawStyle.h"
 #include "CEllipse.h"
@@ -14,6 +15,7 @@
 #include "CProject.h"
 #include "CRectangle.h"
 #include "CRelationship.h"
+#include "CSpatialFrame.h"
 #include "CText.h"
 #include "CTransform.h"
 #include "ColorConvert.h"
@@ -63,11 +65,23 @@ namespace {
 constexpr double kKappa = 0.5522847498307936;
 
 double unitToPoints(const std::string& unit) {
+	if (unit == "pt") {
+		return 1.0;
+	}
 	if (unit == "mm") {
 		return 72.0 / 25.4;
 	}
+	if (unit == "cm") {
+		return 72.0 / 2.54;
+	}
+	if (unit == "m") {
+		return 72.0 / 0.0254;
+	}
 	if (unit == "in") {
 		return 72.0;
+	}
+	if (unit == "ft") {
+		return 72.0 * 12.0;
 	}
 	// px and unknown: 1 user unit = 1 pt
 	return 1.0;
@@ -79,23 +93,56 @@ struct PageMap {
 	double trimBottom = 0.0;
 	double trimW = 0.0;
 	double trimH = 0.0;
-	int originAnchor = 0;
+	/// Origin corner from sibling `rig.spatial.anchor` (offset only, never axis flip).
+	int anchorPoint = ecs::CAnchor::kPointTopLeft;
+	/// Vertical axis sense from root `rig.spatial.frame` (`+y` = PDF/PostScript, `-y` = screen/SVG).
+	bool yUp = false;
 
 	glm::dvec2 toPdf(glm::dvec2 page) const {
+		double ox = trimLeft;
+		double oy = trimBottom + trimH;
+		switch (anchorPoint) {
+		case ecs::CAnchor::kPointTopCenter:
+			ox = trimLeft + trimW * 0.5;
+			oy = trimBottom + trimH;
+			break;
+		case ecs::CAnchor::kPointTopRight:
+			ox = trimLeft + trimW;
+			oy = trimBottom + trimH;
+			break;
+		case ecs::CAnchor::kPointMiddleLeft:
+			ox = trimLeft;
+			oy = trimBottom + trimH * 0.5;
+			break;
+		case ecs::CAnchor::kPointCenter:
+			ox = trimLeft + trimW * 0.5;
+			oy = trimBottom + trimH * 0.5;
+			break;
+		case ecs::CAnchor::kPointMiddleRight:
+			ox = trimLeft + trimW;
+			oy = trimBottom + trimH * 0.5;
+			break;
+		case ecs::CAnchor::kPointBottomLeft:
+			ox = trimLeft;
+			oy = trimBottom;
+			break;
+		case ecs::CAnchor::kPointBottomCenter:
+			ox = trimLeft + trimW * 0.5;
+			oy = trimBottom;
+			break;
+		case ecs::CAnchor::kPointBottomRight:
+			ox = trimLeft + trimW;
+			oy = trimBottom;
+			break;
+		case ecs::CAnchor::kPointTopLeft:
+		default:
+			ox = trimLeft;
+			oy = trimBottom + trimH;
+			break;
+		}
 		const double x = page.x * k;
 		const double y = page.y * k;
-		switch (originAnchor) {
-		case 1: // topRight, y down
-			return {trimLeft + trimW - x, trimBottom + trimH - y};
-		case 2: // bottomLeft, y up
-			return {trimLeft + x, trimBottom + y};
-		case 3: // bottomRight, y up
-			return {trimLeft + trimW - x, trimBottom + y};
-		case 4: // center, y down (same sense as topLeft)
-			return {trimLeft + trimW * 0.5 + x, trimBottom + trimH * 0.5 - y};
-		default: // topLeft, y down
-			return {trimLeft + x, trimBottom + trimH - y};
-		}
+		return {ox + x, yUp ? (oy + y) : (oy - y)};
 	}
 };
 
@@ -185,12 +232,12 @@ struct PdfBasis {
 PdfBasis pageBasis(const glm::mat4& m, const PageMap& map) {
 	const auto o = map.toPdf(xform(m, 0.f, 0.f));
 	const auto px = map.toPdf(xform(m, 1.f, 0.f));
-	const auto py = map.toPdf(xform(m, 0.f, 1.f));
+	// Visual ascender direction in page coordinates: +Y when y-up, -Y when y-down.
+	const auto pyUp = map.toPdf(xform(m, 0.f, map.yUp ? 1.f : -1.f));
 	double ax = px.x - o.x;
 	double ay = px.y - o.y;
-	// Ascender is opposite page-down (+Y): type grows up the page.
-	double cx = o.x - py.x;
-	double cy = o.y - py.y;
+	double cx = pyUp.x - o.x;
+	double cy = pyUp.y - o.y;
 	const double alen = std::hypot(ax, ay);
 	const double clen = std::hypot(cx, cy);
 	if (alen > 1e-9) {
@@ -1051,9 +1098,11 @@ void emitImage(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, MEcs& ecs
 	const float cy0 = rect.y + place.y;
 	const float cx1 = cx0 + place.width;
 	const float cy1 = cy0 + place.height;
-	const auto cBl = map.toPdf(xform(m, cx0, cy1));
-	const auto cBr = map.toPdf(xform(m, cx1, cy1));
-	const auto cTl = map.toPdf(xform(m, cx0, cy0));
+	const float yBottom = map.yUp ? cy0 : cy1;
+	const float yTop = map.yUp ? cy1 : cy0;
+	const auto cBl = map.toPdf(xform(m, cx0, yBottom));
+	const auto cBr = map.toPdf(xform(m, cx1, yBottom));
+	const auto cTl = map.toPdf(xform(m, cx0, yTop));
 	const double destW = std::hypot(cBr.x - cBl.x, cBr.y - cBl.y);
 	const double destH = std::hypot(cTl.x - cBl.x, cTl.y - cBl.y);
 	if (!(destW > 0.01 && destH > 0.01)) {
@@ -1173,8 +1222,9 @@ bool emitTextOutlines(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, ME
 		bool open = false;
 		for (const auto& cmd : outline) {
 			auto pagePt = [&](float dx, float dy) {
-				// FreeType Y-up design units → page Y-down at the glyph origin.
-				return map.toPdf(xform(m, originX + dx * scale, originY - dy * scale));
+				// FreeType Y-up design units to page Y (+dy when y-up, -dy when y-down).
+				return map.toPdf(
+					xform(m, originX + dx * scale, originY + (map.yUp ? dy * scale : -dy * scale)));
 			};
 			switch (cmd.type) {
 			case GlyphPathCmd::Type::Move: {
@@ -1650,12 +1700,34 @@ void attachCatalogExtras(PDFWriter& pdf, MEcs& ecs, CatalogExtender& extender) {
 	pdf.GetDocumentContext().AddDocumentContextExtender(&extender);
 }
 
-PageMap makeMap(const ecs::CPage& page) {
+const ecs::CSpatialFrame* findSpatialFrameFor(MEcs& ecs, entt::entity entity) {
+	auto cur = entity;
+	int guard = 0;
+	while (cur != entt::null && guard++ < 64) {
+		if (ecs.hasComponent<ecs::CSpatialFrame>(cur)) {
+			return &ecs.getComponent<ecs::CSpatialFrame>(cur);
+		}
+		if (!ecs.hasComponent<ecs::CRelationship>(cur)) {
+			break;
+		}
+		cur = ecs.getComponent<ecs::CRelationship>(cur).parent;
+	}
+	for (auto e : ecs.view<ecs::CSpatialFrame>()) {
+		return &ecs.getComponent<ecs::CSpatialFrame>(e);
+	}
+	return nullptr;
+}
+
+PageMap makeMap(MEcs& ecs, entt::entity pageEntity, const ecs::CPage& page) {
 	std::string unit = page.unit;
 	PageMap map;
 	map.k = unitToPoints(unit);
-	// CPage no longer stores an anchor. Absent anchor is top-left, which is
-	// PageMap's default.
+	if (pageEntity != entt::null && ecs.hasComponent<ecs::CAnchor>(pageEntity)) {
+		map.anchorPoint = ecs.getComponent<ecs::CAnchor>(pageEntity).point;
+	}
+	if (const auto* frame = findSpatialFrameFor(ecs, pageEntity)) {
+		map.yUp = (frame->up == ecs::CSpatialFrame::kAxisPosY);
+	}
 	const double bleedL = static_cast<double>(page.bleedLeft) * map.k;
 	const double bleedR = static_cast<double>(page.bleedRight) * map.k;
 	const double bleedB = static_cast<double>(page.bleedBottom) * map.k;
@@ -2058,9 +2130,12 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 
 	const auto sheets = buildSheets(pages, opts.spreads);
 
-	auto resolveUnit = [&](const ecs::CPage& page) {
+	auto resolveUnit = [&](entt::entity pageEntity, const ecs::CPage& page) {
 		if (!page.unit.empty()) {
 			return page.unit;
+		}
+		if (const auto* frame = findSpatialFrameFor(ecs, pageEntity); frame && !frame->unit.empty()) {
+			return frame->unit;
 		}
 		if (const ecs::CProject* doc = project::documentProject(ecs.registry())) {
 			return doc->defaultUnit;
@@ -2152,7 +2227,7 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 			continue;
 		}
 		ecs::CPage combined = ecs.getComponent<ecs::CPage>(primary);
-		combined.unit = resolveUnit(combined);
+		combined.unit = resolveUnit(primary, combined);
 		ensureMarkSlug(combined, opts);
 
 		PageMap leftMap{};
@@ -2160,12 +2235,12 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 		if (sheet.left != entt::null && sheet.right != entt::null) {
 			ecs::CPage leftPage = ecs.getComponent<ecs::CPage>(sheet.left);
 			ecs::CPage rightPage = ecs.getComponent<ecs::CPage>(sheet.right);
-			leftPage.unit = resolveUnit(leftPage);
-			rightPage.unit = resolveUnit(rightPage);
+			leftPage.unit = resolveUnit(sheet.left, leftPage);
+			rightPage.unit = resolveUnit(sheet.right, rightPage);
 			ensureMarkSlug(leftPage, opts);
 			ensureMarkSlug(rightPage, opts);
-			leftMap = makeMap(leftPage);
-			rightMap = makeMap(rightPage);
+			leftMap = makeMap(ecs, sheet.left, leftPage);
+			rightMap = makeMap(ecs, sheet.right, rightPage);
 			rightMap.trimLeft = leftMap.trimLeft + leftMap.trimW;
 			rightMap.trimBottom = leftMap.trimBottom;
 			combined.width = leftPage.width + rightPage.width;
@@ -2179,7 +2254,7 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 			combined.slugTop = std::max(leftPage.slugTop, rightPage.slugTop);
 			combined.slugBottom = std::max(leftPage.slugBottom, rightPage.slugBottom);
 			combined.unit = leftPage.unit;
-			auto map = makeMap(combined);
+			auto map = makeMap(ecs, sheet.left, combined);
 			map.trimW = leftMap.trimW + rightMap.trimW;
 			map.trimH = std::max(leftMap.trimH, rightMap.trimH);
 			leftMap.trimLeft = map.trimLeft;
@@ -2228,7 +2303,7 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 			}
 		} else {
 			ensureMarkSlug(combined, opts);
-			const PageMap map = makeMap(combined);
+			const PageMap map = makeMap(ecs, primary, combined);
 			auto* pdfPage = new PDFPage();
 			setBoxes(pdfPage, combined, map);
 			PageContentContext* cxt = pdfWriter.StartPageContentContext(pdfPage);
