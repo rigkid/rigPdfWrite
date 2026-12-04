@@ -1,9 +1,9 @@
 #include "rigPdfWrite.h"
 
-#include "PdfEmit.h"
 #include "core/RigKitEngine.h"
 #include "core/pack/PackRegistry.h"
 #include "ecs/MEcs.h"
+#include "PdfEmit.h"
 
 #include <memory>
 #include <spdlog/spdlog.h>

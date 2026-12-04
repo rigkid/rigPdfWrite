@@ -39,8 +39,8 @@ A no-op `varfont_gl` stub links so core does not pull OpenGL into this leaf.
 
 ```bash
 cmake -S packs/rigPdfWrite/examples/pdf -B packs/rigPdfWrite/examples/pdf/build -DIMVARFONT_ROOT=../ImVarFont
-cmake --build packs/rigPdfWrite/examples/pdf/build --target pdf
-./packs/rigPdfWrite/examples/pdf/build/bin/pdf --smoke-pdf
+cmake --build packs/rigPdfWrite/examples/pdf/build --target example-pdf
+./packs/rigPdfWrite/examples/pdf/build/bin/example-pdf --smoke-pdf
 ```
 
 Writes `<exeDir>/data/export/page.pdf`. Example ships `data/fonts/RobotoFlex.ttf` and a `CText` run with `features=liga`.

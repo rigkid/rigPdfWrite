@@ -2,8 +2,8 @@
 
 #include <string>
 
-#include "PdfEmit.h"
 #include "core/pack/IPack.h"
+#include "PdfEmit.h"
 
 namespace rigkit {
 
