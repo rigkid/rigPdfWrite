@@ -1,8 +1,8 @@
 #include "PdfEmit.h"
 
 #include "ecs/MEcs.h"
-#include "CAssetRef.h"
 #include "CAnchor.h"
+#include "CAssetRef.h"
 #include "CColor.h"
 #include "CDrawStyle.h"
 #include "CEllipse.h"
@@ -95,7 +95,8 @@ struct PageMap {
 	double trimH = 0.0;
 	/// Origin corner from sibling `rig.spatial.anchor` (offset only, never axis flip).
 	int anchorPoint = ecs::CAnchor::kPointTopLeft;
-	/// Vertical axis sense from root `rig.spatial.frame` (`+y` = PDF/PostScript, `-y` = screen/SVG).
+	/// Vertical axis sense from root `rig.spatial.frame` (`+y` = PDF/PostScript, `-y` =
+	/// screen/SVG).
 	bool yUp = false;
 
 	glm::dvec2 toPdf(glm::dvec2 page) const {
@@ -1032,18 +1033,90 @@ std::string resolveImagePath(MEcs& ecs, const std::string& path) {
 }
 
 bool isImageFrame(MEcs& ecs, entt::entity entity) {
-	if (!ecs.hasComponent<ecs::CAssetRef>(entity) || !ecs.hasComponent<ecs::CRectangle>(entity)) {
-		return false;
+	return layout::isImageFrame(ecs, entity);
+}
+
+void emitPathContour(PageContentContext* cxt, const ecs::CPath& path, const glm::mat4& m,
+					 const PageMap& map) {
+	glm::dvec2 last{0, 0};
+	bool have = false;
+	for (const auto& cmd : path.commands) {
+		using Cmd = ecs::CPath::Cmd;
+		switch (cmd.type) {
+		case Cmd::MoveTo: {
+			const auto p = map.toPdf(xform(m, cmd.p.x, cmd.p.y));
+			cxt->m(p.x, p.y);
+			last = {cmd.p.x, cmd.p.y};
+			have = true;
+			break;
+		}
+		case Cmd::LineTo: {
+			const auto p = map.toPdf(xform(m, cmd.p.x, cmd.p.y));
+			cxt->l(p.x, p.y);
+			last = {cmd.p.x, cmd.p.y};
+			have = true;
+			break;
+		}
+		case Cmd::CubicTo: {
+			const auto c1 = map.toPdf(xform(m, cmd.c1.x, cmd.c1.y));
+			const auto c2 = map.toPdf(xform(m, cmd.c2.x, cmd.c2.y));
+			const auto p = map.toPdf(xform(m, cmd.p.x, cmd.p.y));
+			cxt->c(c1.x, c1.y, c2.x, c2.y, p.x, p.y);
+			last = {cmd.p.x, cmd.p.y};
+			have = true;
+			break;
+		}
+		case Cmd::QuadTo: {
+			if (!have) {
+				break;
+			}
+			const glm::dvec2 p0 = last;
+			const glm::dvec2 c{cmd.c1.x, cmd.c1.y};
+			const glm::dvec2 p{cmd.p.x, cmd.p.y};
+			const glm::dvec2 c1 = p0 + (2.0 / 3.0) * (c - p0);
+			const glm::dvec2 c2 = p + (2.0 / 3.0) * (c - p);
+			const auto pc1 =
+				map.toPdf(xform(m, static_cast<float>(c1.x), static_cast<float>(c1.y)));
+			const auto pc2 =
+				map.toPdf(xform(m, static_cast<float>(c2.x), static_cast<float>(c2.y)));
+			const auto pp = map.toPdf(xform(m, cmd.p.x, cmd.p.y));
+			cxt->c(pc1.x, pc1.y, pc2.x, pc2.y, pp.x, pp.y);
+			last = p;
+			break;
+		}
+		case Cmd::Close:
+			cxt->h();
+			break;
+		default:
+			break;
+		}
 	}
-	const auto& ref = ecs.getComponent<ecs::CAssetRef>(entity);
-	return ref.kind == ecs::CAssetRef::Kind::Image && !ref.path.empty();
 }
 
 void emitImage(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, MEcs& ecs,
 			   entt::entity entity, const glm::mat4& m, const PageMap& map) {
 	const auto& ref = ecs.getComponent<ecs::CAssetRef>(entity);
-	const auto& rect = ecs.getComponent<ecs::CRectangle>(entity);
-	if (rect.width <= 0.f || rect.height <= 0.f) {
+	float boxX = 0.f;
+	float boxY = 0.f;
+	float boxW = 0.f;
+	float boxH = 0.f;
+	const bool hasPath =
+		ecs.hasComponent<ecs::CPath>(entity) && !ecs.getComponent<ecs::CPath>(entity).empty();
+	if (ecs.hasComponent<ecs::CRectangle>(entity)) {
+		const auto& rect = ecs.getComponent<ecs::CRectangle>(entity);
+		boxX = rect.x;
+		boxY = rect.y;
+		boxW = rect.width;
+		boxH = rect.height;
+	} else if (hasPath) {
+		if (!layout::pathLocalBounds(ecs.getComponent<ecs::CPath>(entity), boxX, boxY, boxW,
+									 boxH)) {
+			return;
+		}
+	} else {
+		return;
+	}
+	if (boxW <= 0.f || boxH <= 0.f) {
 		return;
 	}
 	std::string path = resolveImagePath(ecs, ref.path);
@@ -1089,13 +1162,13 @@ void emitImage(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, MEcs& ecs
 		fit = ecs.getComponent<ecs::CImageFit>(entity);
 	}
 	const float pxPerLocal = map.k > 0.0 ? static_cast<float>(map.k) : 0.f;
-	const auto place = ecs::resolveImageContent(rect.width, rect.height, static_cast<float>(dimW),
+	const auto place = ecs::resolveImageContent(boxW, boxH, static_cast<float>(dimW),
 												static_cast<float>(dimH), fit, pxPerLocal);
 	if (place.width <= 0.f || place.height <= 0.f) {
 		return;
 	}
-	const float cx0 = rect.x + place.x;
-	const float cy0 = rect.y + place.y;
+	const float cx0 = boxX + place.x;
+	const float cy0 = boxY + place.y;
 	const float cx1 = cx0 + place.width;
 	const float cy1 = cy0 + place.height;
 	const float yBottom = map.yUp ? cy0 : cy1;
@@ -1108,26 +1181,34 @@ void emitImage(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, MEcs& ecs
 	if (!(destW > 0.01 && destH > 0.01)) {
 		return;
 	}
-	const bool needsClip = place.x < place.boxX - 1e-4f || place.y < place.boxY - 1e-4f ||
-						   place.x + place.width > place.boxX + place.boxW + 1e-4f ||
-						   place.y + place.height > place.boxY + place.boxH + 1e-4f;
+	const bool needsBoxClip = place.x < place.boxX - 1e-4f || place.y < place.boxY - 1e-4f ||
+							  place.x + place.width > place.boxX + place.boxW + 1e-4f ||
+							  place.y + place.height > place.boxY + place.boxH + 1e-4f;
+	const bool needsClip = hasPath || needsBoxClip;
 	if (needsClip) {
-		const float bx0 = rect.x + place.boxX;
-		const float by0 = rect.y + place.boxY;
-		const float bx1 = bx0 + place.boxW;
-		const float by1 = by0 + place.boxH;
-		const auto bBl = map.toPdf(xform(m, bx0, by1));
-		const auto bBr = map.toPdf(xform(m, bx1, by1));
-		const auto bTr = map.toPdf(xform(m, bx1, by0));
-		const auto bTl = map.toPdf(xform(m, bx0, by0));
 		cxt->q();
-		cxt->m(bBl.x, bBl.y);
-		cxt->l(bBr.x, bBr.y);
-		cxt->l(bTr.x, bTr.y);
-		cxt->l(bTl.x, bTl.y);
-		cxt->h();
-		cxt->W();
-		cxt->n();
+		if (hasPath) {
+			const auto& clipPath = ecs.getComponent<ecs::CPath>(entity);
+			emitPathContour(cxt, clipPath, m, map);
+			cxt->W();
+			cxt->n();
+		} else {
+			const float bx0 = boxX + place.boxX;
+			const float by0 = boxY + place.boxY;
+			const float bx1 = bx0 + place.boxW;
+			const float by1 = by0 + place.boxH;
+			const auto bBl = map.toPdf(xform(m, bx0, by1));
+			const auto bBr = map.toPdf(xform(m, bx1, by1));
+			const auto bTr = map.toPdf(xform(m, bx1, by0));
+			const auto bTl = map.toPdf(xform(m, bx0, by0));
+			cxt->m(bBl.x, bBl.y);
+			cxt->l(bBr.x, bBr.y);
+			cxt->l(bTr.x, bTr.y);
+			cxt->l(bTl.x, bTl.y);
+			cxt->h();
+			cxt->W();
+			cxt->n();
+		}
 	}
 
 	pdf.PausePageContentContext(cxt);
@@ -2134,7 +2215,8 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 		if (!page.unit.empty()) {
 			return page.unit;
 		}
-		if (const auto* frame = findSpatialFrameFor(ecs, pageEntity); frame && !frame->unit.empty()) {
+		if (const auto* frame = findSpatialFrameFor(ecs, pageEntity);
+			frame && !frame->unit.empty()) {
 			return frame->unit;
 		}
 		if (const ecs::CProject* doc = project::documentProject(ecs.registry())) {
@@ -2149,11 +2231,24 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 		const ResolvedStyle style = resolveStyle(ecs, entity);
 		const bool hasPaint = style.fill.on || style.stroke.on;
 
-		if (ecs.hasComponent<ecs::CPath>(entity) && hasPaint) {
+		const bool imageFrame = !isText && isImageFrame(ecs, entity);
+		// Image frames: fill under the picture, stroke over it.
+		if (imageFrame && hasPaint && style.fill.on) {
+			ResolvedStyle fillOnly = style;
+			fillOnly.stroke.on = false;
+			if (ecs.hasComponent<ecs::CPath>(entity)) {
+				emitPath(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CPath>(entity), m, map,
+						 &fillOnly, separations, overprints, opacities);
+			} else if (ecs.hasComponent<ecs::CRectangle>(entity)) {
+				emitRect(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CRectangle>(entity), m, map,
+						 fillOnly, separations, overprints, opacities);
+			}
+		}
+		if (!imageFrame && ecs.hasComponent<ecs::CPath>(entity) && hasPaint) {
 			emitPath(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CPath>(entity), m, map, &style,
 					 separations, overprints, opacities);
 		}
-		if (ecs.hasComponent<ecs::CRectangle>(entity) && hasPaint) {
+		if (!imageFrame && ecs.hasComponent<ecs::CRectangle>(entity) && hasPaint) {
 			emitRect(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CRectangle>(entity), m, map,
 					 style, separations, overprints, opacities);
 		}
@@ -2165,8 +2260,19 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 			emitLine(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CLine>(entity), m, map, style,
 					 separations, overprints, opacities);
 		}
-		if (!isText && isImageFrame(ecs, entity)) {
+		if (imageFrame) {
 			emitImage(cxt, pdfPage, pdfWriter, ecs, entity, m, map);
+		}
+		if (imageFrame && hasPaint && style.stroke.on) {
+			ResolvedStyle strokeOnly = style;
+			strokeOnly.fill.on = false;
+			if (ecs.hasComponent<ecs::CPath>(entity)) {
+				emitPath(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CPath>(entity), m, map,
+						 &strokeOnly, separations, overprints, opacities);
+			} else if (ecs.hasComponent<ecs::CRectangle>(entity)) {
+				emitRect(cxt, pdfPage, pdfWriter, ecs.getComponent<ecs::CRectangle>(entity), m, map,
+						 strokeOnly, separations, overprints, opacities);
+			}
 		}
 		if (isText) {
 			emitText(pdfWriter, cxt, pdfPage, ecs, entity, ecs.getComponent<ecs::CText>(entity), m,
