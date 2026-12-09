@@ -53,7 +53,7 @@
 #include <string>
 #include <vector>
 
-#if RIGPDF_HAS_VARFONT
+#if RIGKIT_HAS_VARFONT
 #include "PdfShape.h"
 #include "varfont_core.h"
 #endif
@@ -842,6 +842,8 @@ void applyStyle(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const Re
 			}
 			cxt->d(dash.data(), static_cast<int>(dash.size()),
 				   static_cast<double>(style.dashOffset) * widthScale);
+		} else {
+			cxt->d(nullptr, 0, 0.0);
 		}
 	}
 }
@@ -984,7 +986,7 @@ void emitLine(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, const ecs:
 	cxt->S();
 }
 
-#if RIGPDF_HAS_VARFONT
+#if RIGKIT_HAS_VARFONT
 struct FaceCache {
 	std::map<std::string, VarFont::Face*> faces;
 	~FaceCache() {
@@ -1265,7 +1267,7 @@ void emitImage(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, MEcs& ecs
 // Filled for the duration of emitText so outline paint can share OpacityCache.
 thread_local OpacityCache* gActiveOpacities = nullptr;
 
-#if RIGPDF_HAS_VARFONT
+#if RIGKIT_HAS_VARFONT
 bool emitTextOutlines(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, MEcs& ecs,
 					  entt::entity entity, const ecs::CText& text, const glm::mat4& m,
 					  const PageMap& map, SeparationCache& seps, FaceCache& faces,
@@ -1444,7 +1446,7 @@ bool pushTextFrameClip(PageContentContext* cxt, MEcs& ecs, entt::entity frame, e
 void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 			  entt::entity entity, const ecs::CText& text, const glm::mat4& m, const PageMap& map,
 			  SeparationCache& seps, OpacityCache& opacities, entt::entity parentPage
-#if RIGPDF_HAS_VARFONT
+#if RIGKIT_HAS_VARFONT
 			  ,
 			  FaceCache& faces
 #endif
@@ -1465,7 +1467,7 @@ void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 	}
 
 	std::string fontPath = ref.path;
-#if RIGPDF_HAS_VARFONT
+#if RIGKIT_HAS_VARFONT
 	fontPath = resolveFontPath(ref.path, documentPacketRoot(ecs));
 #endif
 	if (fontPath.empty()) {
@@ -1477,7 +1479,7 @@ void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 	const entt::entity clipFrame = textClipFrame(ecs, entity, parentPage);
 	const bool clipped = pushTextFrameClip(cxt, ecs, clipFrame, parentPage, map);
 
-#if RIGPDF_HAS_VARFONT
+#if RIGKIT_HAS_VARFONT
 	// Axes / tracking / features leave the file-on-disk instance: paint the
 	// FreeType outlines so paper matches the screen morph. Selectable Tj stays
 	// for plain runs that use the default instance.
@@ -1519,7 +1521,7 @@ void emitText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs& ecs,
 	cxt->ET();
 	if (text.underline || text.strikeThrough) {
 		double advance = 0.0;
-#if RIGPDF_HAS_VARFONT
+#if RIGKIT_HAS_VARFONT
 		if (auto* face = faces.get(fontPath)) {
 			constexpr float kRefEm = 64.f;
 			advance = static_cast<double>(VarFont::CalcTextWidth(face, kRefEm, text.text.c_str()) *
@@ -2100,7 +2102,7 @@ void collectFontProblems(MEcs& ecs, const std::vector<entt::entity>& pages,
 				continue;
 			}
 			std::string fontPath = ref.path;
-#if RIGPDF_HAS_VARFONT
+#if RIGKIT_HAS_VARFONT
 			fontPath = resolveFontPath(ref.path, documentPacketRoot(ecs));
 			if (fontPath.empty()) {
 				fontPath = ref.path;
@@ -2205,7 +2207,7 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 	SeparationCache separations;
 	OverprintCache overprints;
 	OpacityCache opacities;
-#if RIGPDF_HAS_VARFONT
+#if RIGKIT_HAS_VARFONT
 	FaceCache faces;
 #endif
 
@@ -2277,7 +2279,7 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 		if (isText) {
 			emitText(pdfWriter, cxt, pdfPage, ecs, entity, ecs.getComponent<ecs::CText>(entity), m,
 					 map, separations, opacities, parentPage
-#if RIGPDF_HAS_VARFONT
+#if RIGKIT_HAS_VARFONT
 					 ,
 					 faces
 #endif
