@@ -71,9 +71,9 @@ if(NOT TARGET rigLayoutComponent)
 endif()
 
 include("${RIGKIT_ROOT}/cmake/ImVarFontCore.cmake")
-set(RIGPDF_HAS_VARFONT FALSE)
+set(_rigPdfWrite_has_varfont FALSE)
 if(TARGET imvarfont_core)
-	set(RIGPDF_HAS_VARFONT TRUE)
+	set(_rigPdfWrite_has_varfont TRUE)
 else()
 	message(STATUS "rigPdfWrite: imvarfont_core unavailable - CText falls back to WriteText")
 endif()
@@ -84,7 +84,7 @@ set(_rigPdfWrite_sources
 	src/PdfEmit.cpp
 	src/PdfEmit.h
 )
-if(RIGPDF_HAS_VARFONT)
+if(_rigPdfWrite_has_varfont)
 	list(APPEND _rigPdfWrite_sources
 		src/PdfShape.cpp
 		src/PdfShape.h
@@ -132,8 +132,9 @@ endif()
 target_include_directories(${PACK_NAME} PUBLIC
 	$<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/src>
 )
+target_compile_definitions(${PACK_NAME} PUBLIC RIGKIT_HAS_RIGPDFWRITE=1)
 
-if(RIGPDF_HAS_VARFONT)
+if(_rigPdfWrite_has_varfont)
 	set(_rigComponent_src "${CMAKE_CURRENT_LIST_DIR}/../rigComponent/src")
 	if(EXISTS "${_rigComponent_src}/CText.h")
 		target_include_directories(${PACK_NAME} PRIVATE "${_rigComponent_src}")
@@ -156,7 +157,6 @@ if(RIGPDF_HAS_VARFONT)
 	elseif(TARGET PDFHummus::FreeType)
 		target_link_libraries(${PACK_NAME} PRIVATE PDFHummus::FreeType)
 	endif()
-	target_compile_definitions(${PACK_NAME} PRIVATE RIGPDF_HAS_VARFONT=1)
 	message(STATUS "rigPdfWrite: shaped CText via imvarfont_core")
 endif()
 
