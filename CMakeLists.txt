@@ -83,6 +83,11 @@ set(_rigPdfWrite_sources
 	src/rigPdfWrite.h
 	src/PdfEmit.cpp
 	src/PdfEmit.h
+	src/PdfEmitInternal.h
+	src/PdfEmitPreflight.cpp
+	src/PdfEmitPrimitives.cpp
+	src/PdfEmitText.cpp
+	src/PdfEmitMarks.cpp
 )
 if(_rigPdfWrite_has_varfont)
 	list(APPEND _rigPdfWrite_sources
