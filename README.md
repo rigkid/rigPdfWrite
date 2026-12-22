@@ -18,7 +18,7 @@ auto pdf = std::make_shared<rigkit::rigPdfWrite>();
 packs->registerPack(pdf);
 packs->initAll();
 packs->setupAll();
-pdf->writeFile(AppPaths::joinPath(AppPaths::getDataDir(), "export/page.pdf"));
+pdf->writeFile(rigkit::appPaths::joinPath(rigkit::appPaths::getDataDir(), "export/page.pdf"));
 ```
 
 Or `rigkit::pdf::writeFile(*ecs, path)`.

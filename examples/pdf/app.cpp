@@ -174,7 +174,7 @@ void PdfApp::setup() {
 	rig::parentTo(*ecs, turned, page);
 
 	namespace fs = std::filesystem;
-	const fs::path smokeImg = fs::path(AppPaths::getDataDir()) / "export" / "smoke_turn.png";
+	const fs::path smokeImg = fs::path(rigkit::appPaths::getDataDir()) / "export" / "smoke_turn.png";
 	{
 		fs::create_directories(smokeImg.parent_path());
 		// Minimal 2×2 RGB PNG (IHDR + IDAT + IEND) so DrawImage has a file.
@@ -228,7 +228,7 @@ void PdfApp::setup() {
 	rig::parentTo(*ecs, guideMark, page);
 	rigkit::layout::assignDocumentLayer(*ecs, guideMark, guideLayer);
 
-	const fs::path out = fs::path(AppPaths::getDataDir()) / "export" / "page.pdf";
+	const fs::path out = fs::path(rigkit::appPaths::getDataDir()) / "export" / "page.pdf";
 	rigkit::pdf::PdfExportOptions opts;
 	if (m_smoke) {
 		// Byte-scan page operators; production keeps compression on.
@@ -416,7 +416,7 @@ void PdfApp::setup() {
 			}
 			ecs->getComponent<rigkit::ecs::CLayer>(plate).order = 20;
 
-			const fs::path spreadOut = fs::path(AppPaths::getDataDir()) / "export" / "spread.pdf";
+			const fs::path spreadOut = fs::path(rigkit::appPaths::getDataDir()) / "export" / "spread.pdf";
 			rigkit::pdf::PdfExportOptions spreadOpts;
 			spreadOpts.compressStreams = false;
 			spreadOpts.spreads = false;

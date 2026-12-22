@@ -184,7 +184,7 @@ bool imageIsDeviceCmyk(PDFWriter& pdf, const std::string& path) {
 	return jpegIsDeviceCmyk(pdf, path) || tiffIsDeviceCmyk(path);
 }
 
-void rgbaToRgb8(const rig::pixel::Raster& raster, std::vector<std::uint8_t>& rgb,
+void rgbaToRgb8(const rigkit::pixel::Raster& raster, std::vector<std::uint8_t>& rgb,
 				std::vector<std::uint8_t>& alpha, bool* hasTranslucent) {
 	const size_t n = static_cast<size_t>(raster.width) * static_cast<size_t>(raster.height);
 	rgb.resize(n * 3);
@@ -674,19 +674,19 @@ void emitImage(PageContentContext* cxt, PDFPage* page, PDFWriter& pdf, MEcs& ecs
 
 	double dimW = 0.0;
 	double dimH = 0.0;
-	rig::pixel::Raster raster;
+	rigkit::pixel::Raster raster;
 	std::vector<std::uint8_t> rgb;
 	std::vector<std::uint8_t> alpha;
 	std::vector<std::uint8_t> cmyk;
 	ObjectIDType imageId = 0;
 
 	if (rewriteColour) {
-		if (!rig::image::load(path, raster, 0) || raster.width < 1 || raster.height < 1) {
+		if (!rigkit::image::load(path, raster, 0) || raster.width < 1 || raster.height < 1) {
 			spdlog::warn("[rigPdfWrite] image decode failed path='{}'", path);
 			return;
 		}
 		if (state.forceDeviceCmyk) {
-			rig::image::flattenOnWhiteInPlace(raster);
+			rigkit::image::flattenOnWhiteInPlace(raster);
 		}
 		dimW = static_cast<double>(raster.width);
 		dimH = static_cast<double>(raster.height);

@@ -158,11 +158,11 @@ std::string resolveFontAssetPath(const std::string& fontPath, const std::string&
 			return underData.string();
 		}
 	}
-	const fs::path underFonts = fs::path(AppPaths::getFontsDir()) / fontPath;
+	const fs::path underFonts = fs::path(appPaths::getFontsDir()) / fontPath;
 	if (fs::exists(underFonts, ec)) {
 		return underFonts.string();
 	}
-	const fs::path withTtf = fs::path(AppPaths::getFontsDir()) / (fontPath + ".ttf");
+	const fs::path withTtf = fs::path(appPaths::getFontsDir()) / (fontPath + ".ttf");
 	if (fs::exists(withTtf, ec)) {
 		return withTtf.string();
 	}
@@ -235,23 +235,56 @@ std::vector<entt::entity> collectExportPages(MEcs& ecs) {
 	return pages;
 }
 
-std::vector<EmitSheet> buildSheets(const std::vector<entt::entity>& pages, bool spreads) {
+std::vector<EmitSheet> buildSheets(MEcs& ecs, const std::vector<entt::entity>& pages,
+								   bool spreads) {
 	std::vector<EmitSheet> sheets;
 	if (pages.empty()) {
 		return sheets;
 	}
 	if (!spreads) {
 		for (auto e : pages) {
-			sheets.push_back({entt::null, e});
+			sheets.push_back({{e}});
 		}
 		return sheets;
 	}
-	sheets.push_back({entt::null, pages.front()});
+	bool facingOn = false;
+	int binding = 0;
+	layout::documentFacing(ecs, facingOn, binding);
+	if (facingOn) {
+		// The document's spread model decides the grouping: the printer sheet matches
+		// what the page reader shows (including 3+ leaf cover wraps).
+		const auto exported = [&](entt::entity e) {
+			return std::find(pages.begin(), pages.end(), e) != pages.end();
+		};
+		std::vector<entt::entity> placed;
+		for (const auto& run : layout::documentSpreads(ecs)) {
+			EmitSheet s;
+			for (auto e : run) {
+				if (exported(e)) {
+					s.panels.push_back(e);
+					placed.push_back(e);
+				}
+			}
+			if (!s.panels.empty()) {
+				sheets.push_back(std::move(s));
+			}
+		}
+		// Anything the spread model skipped still prints, as its own sheet.
+		for (auto e : pages) {
+			if (std::find(placed.begin(), placed.end(), e) == placed.end()) {
+				sheets.push_back({{e}});
+			}
+		}
+		return sheets;
+	}
+	sheets.push_back({{pages.front()}});
 	for (size_t i = 1; i < pages.size(); i += 2) {
 		EmitSheet s;
-		s.left = pages[i];
-		s.right = (i + 1 < pages.size()) ? pages[i + 1] : entt::null;
-		sheets.push_back(s);
+		s.panels.push_back(pages[i]);
+		if (i + 1 < pages.size()) {
+			s.panels.push_back(pages[i + 1]);
+		}
+		sheets.push_back(std::move(s));
 	}
 	return sheets;
 }

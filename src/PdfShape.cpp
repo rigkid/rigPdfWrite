@@ -133,11 +133,11 @@ std::string resolveFontPath(const std::string& fontPath, const std::string& pack
 			return underData.string();
 		}
 	}
-	const fs::path underFonts = fs::path(AppPaths::getFontsDir()) / fontPath;
+	const fs::path underFonts = fs::path(appPaths::getFontsDir()) / fontPath;
 	if (fs::exists(underFonts)) {
 		return underFonts.string();
 	}
-	const fs::path withTtf = fs::path(AppPaths::getFontsDir()) / (fontPath + ".ttf");
+	const fs::path withTtf = fs::path(appPaths::getFontsDir()) / (fontPath + ".ttf");
 	if (fs::exists(withTtf)) {
 		return withTtf.string();
 	}

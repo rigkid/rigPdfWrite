@@ -379,7 +379,7 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 	attachCatalogExtras(pdfWriter, ecs, catalogExtender);
 	detail::TextFaceCache faces;
 
-	const auto sheets = detail::buildSheets(pages, opts.spreads);
+	const auto sheets = detail::buildSheets(ecs, pages, opts.spreads);
 
 	auto emitPageContent = [&](PageContentContext* cxt, PDFPage* pdfPage, entt::entity pageEntity,
 							   const detail::PageMap& map, bool spanningNeighbours) {
@@ -428,45 +428,68 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 	};
 
 	for (const auto& sheet : sheets) {
-		const auto primary = sheet.right != entt::null ? sheet.right : sheet.left;
-		if (primary == entt::null) {
+		if (sheet.panels.empty()) {
 			continue;
 		}
+		// The last panel supplies the sheet's page properties (name, boxes), as the recto did
+		// for a two-leaf spread.
+		const auto primary = sheet.panels.back();
 		ecs::CPage combined = ecs.getComponent<ecs::CPage>(primary);
 		combined.unit = detail::resolvePageUnit(ecs, primary, combined);
 		detail::ensureMarkSlug(combined, opts);
 
-		detail::PageMap leftMap{};
-		detail::PageMap rightMap{};
-		if (sheet.left != entt::null && sheet.right != entt::null) {
-			ecs::CPage leftPage = ecs.getComponent<ecs::CPage>(sheet.left);
-			ecs::CPage rightPage = ecs.getComponent<ecs::CPage>(sheet.right);
-			leftPage.unit = detail::resolvePageUnit(ecs, sheet.left, leftPage);
-			rightPage.unit = detail::resolvePageUnit(ecs, sheet.right, rightPage);
-			detail::ensureMarkSlug(leftPage, opts);
-			detail::ensureMarkSlug(rightPage, opts);
-			leftMap = detail::makePageMap(ecs, sheet.left, leftPage);
-			rightMap = detail::makePageMap(ecs, sheet.right, rightPage);
-			rightMap.trimLeft = leftMap.trimLeft + leftMap.trimW;
-			rightMap.trimBottom = leftMap.trimBottom;
-			combined.width = leftPage.width + rightPage.width;
-			combined.height = std::max(leftPage.height, rightPage.height);
-			combined.bleedLeft = leftPage.bleedLeft;
-			combined.bleedRight = rightPage.bleedRight;
-			combined.bleedTop = std::max(leftPage.bleedTop, rightPage.bleedTop);
-			combined.bleedBottom = std::max(leftPage.bleedBottom, rightPage.bleedBottom);
-			combined.slugLeft = leftPage.slugLeft;
-			combined.slugRight = rightPage.slugRight;
-			combined.slugTop = std::max(leftPage.slugTop, rightPage.slugTop);
-			combined.slugBottom = std::max(leftPage.slugBottom, rightPage.slugBottom);
-			combined.unit = leftPage.unit;
-			auto map = detail::makePageMap(ecs, sheet.left, combined);
-			map.trimW = leftMap.trimW + rightMap.trimW;
-			map.trimH = std::max(leftMap.trimH, rightMap.trimH);
-			leftMap.trimLeft = map.trimLeft;
-			leftMap.trimBottom = map.trimBottom;
-			rightMap.trimLeft = map.trimLeft + leftMap.trimW;
-			rightMap.trimBottom = map.trimBottom;
+		if (sheet.panels.size() >= 2) {
+			// Two or more leaves side by side: a printer spread, or a flat cover wrap
+			// (back | spine | front, with flaps when present).
+			std::vector<ecs::CPage> panelPages;
+			std::vector<detail::PageMap> panelMaps;
+			for (auto panel : sheet.panels) {
+				ecs::CPage p = ecs.getComponent<ecs::CPage>(panel);
+				p.unit = detail::resolvePageUnit(ecs, panel, p);
+				detail::ensureMarkSlug(p, opts);
+				panelMaps.push_back(detail::makePageMap(ecs, panel, p));
+				panelPages.push_back(std::move(p));
+			}
+			const auto& first = panelPages.front();
+			const auto& last = panelPages.back();
+			combined.width = 0.f;
+			combined.height = 0.f;
+			combined.bleedTop = 0.f;
+			combined.bleedBottom = 0.f;
+			combined.slugTop = 0.f;
+			combined.slugBottom = 0.f;
+			for (const auto& p : panelPages) {
+				combined.width += p.width;
+				combined.height = std::max(combined.height, p.height);
+				combined.bleedTop = std::max(combined.bleedTop, p.bleedTop);
+				combined.bleedBottom = std::max(combined.bleedBottom, p.bleedBottom);
+				combined.slugTop = std::max(combined.slugTop, p.slugTop);
+				combined.slugBottom = std::max(combined.slugBottom, p.slugBottom);
+			}
+			combined.bleedLeft = first.bleedLeft;
+			combined.bleedRight = last.bleedRight;
+			combined.slugLeft = first.slugLeft;
+			combined.slugRight = last.slugRight;
+			combined.unit = first.unit;
+			auto map = detail::makePageMap(ecs, sheet.panels.front(), combined);
+			map.trimW = 0.0;
+			map.trimH = 0.0;
+			for (const auto& pm : panelMaps) {
+				map.trimW += pm.trimW;
+				map.trimH = std::max(map.trimH, pm.trimH);
+			}
+			// Each leaf's trim box sits after the previous ones; `foldX` records the
+			// boundaries (spine and flap folds) for the fold marks.
+			std::vector<double> foldX;
+			double cursor = map.trimLeft;
+			for (auto& pm : panelMaps) {
+				const double w = pm.trimW;
+				pm.trimLeft = cursor;
+				pm.trimBottom = map.trimBottom;
+				cursor += w;
+				foldX.push_back(cursor - map.trimLeft);
+			}
+			foldX.pop_back(); // no fold after the last leaf
 
 			auto* pdfPage = new PDFPage();
 			detail::setPageBoxes(pdfPage, combined, map);
@@ -481,17 +504,21 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 			}
 			// Same clip-and-borrow path as POD singles: without the borrow,
 			// bleed clip would delete the right half of a verso-parented frame.
-			emitPageContent(cxt, pdfPage, sheet.left, leftMap, true);
-			emitPageContent(cxt, pdfPage, sheet.right, rightMap, true);
-			if (opts.cropMarks) {
-				detail::emitSpineMarks(cxt, map, leftMap.trimW);
+			for (size_t i = 0; i < sheet.panels.size(); ++i) {
+				emitPageContent(cxt, pdfPage, sheet.panels[i], panelMaps[i], true);
 			}
-			char label[160];
-			std::snprintf(label, sizeof(label), "%s  %s|%s",
-						  std::filesystem::path(path).filename().string().c_str(),
-						  ecs.getComponent<ecs::CPage>(sheet.left).name.c_str(),
-						  ecs.getComponent<ecs::CPage>(sheet.right).name.c_str());
-			detail::emitPrinterMarks(cxt, pdfWriter, combined, map, opts, label);
+			if (opts.cropMarks) {
+				for (const double x : foldX) {
+					detail::emitSpineMarks(cxt, map, x);
+				}
+			}
+			std::string names;
+			for (auto panel : sheet.panels) {
+				names += (names.empty() ? "" : "|") + ecs.getComponent<ecs::CPage>(panel).name;
+			}
+			const std::string label =
+				std::filesystem::path(path).filename().string() + "  " + names;
+			detail::emitPrinterMarks(cxt, pdfWriter, combined, map, opts, label.c_str());
 			if (pdfWriter.EndPageContentContext(cxt) != PDFHummus::eSuccess) {
 				spdlog::error("[rigPdfWrite] EndPageContentContext failed");
 				pdfWriter.EndPDF();

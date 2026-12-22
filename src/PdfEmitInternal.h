@@ -90,9 +90,10 @@ struct PdfEmitState {
 	OpacityCache opacities;
 };
 
+/// One output PDF page: a single leaf, or a spread of two or more leaves side by side
+/// (left to right, same order and offsets as the page reader).
 struct EmitSheet {
-	entt::entity left{entt::null};
-	entt::entity right{entt::null};
+	std::vector<entt::entity> panels;
 };
 
 class TextFaceCache {
@@ -122,7 +123,11 @@ const ecs::CSpatialFrame* findSpatialFrameFor(MEcs& ecs, entt::entity entity);
 std::string resolvePageUnit(MEcs& ecs, entt::entity pageEntity, const ecs::CPage& page);
 PageMap makePageMap(MEcs& ecs, entt::entity pageEntity, const ecs::CPage& page);
 std::vector<entt::entity> collectExportPages(MEcs& ecs);
-std::vector<EmitSheet> buildSheets(const std::vector<entt::entity>& pages, bool spreads);
+/// @param spreads Group leaves into the document's own spreads (`layout::documentSpreads`:
+/// facing start side, keepWithNext chains, allPagesSpread cover wraps). A document with facing
+/// off has no spreads of its own; it falls back to a lone first leaf, then verso|recto pairs.
+std::vector<EmitSheet> buildSheets(MEcs& ecs, const std::vector<entt::entity>& pages,
+								   bool spreads);
 void collectTransparencyProblems(MEcs& ecs, const std::vector<entt::entity>& pages,
 								 std::vector<PdfWriteProblem>& out);
 void collectFontProblems(MEcs& ecs, const std::vector<entt::entity>& pages,

@@ -17,8 +17,10 @@ namespace pdf {
 
 /**
  * @brief Print / PDF/X options for one export.
- * @details Empty `pdfX` leaves the project envelope unchanged. `spreads` pairs
- * verso|recto after a lone first recto for a printer spread sheet. Per-page
+ * @details Empty `pdfX` leaves the project envelope unchanged. `spreads` writes one
+ * sheet per document spread (`layout::documentSpreads`: facing start side, keepWithNext
+ * chains, and 3+ leaf cover wraps such as back|spine|front laid flat). A document with
+ * facing off falls back to a lone first leaf, then verso|recto pairs. Per-page
  * (POD) emit also paints spanning items from other leaves of the same facing
  * spread onto each sheet, clipped to that page's bleed. Marks live in slug;
  * slug is expanded when marks are on and the page has no room.
