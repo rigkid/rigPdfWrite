@@ -325,7 +325,9 @@ void collectTransparencyProblems(MEcs& ecs, const std::vector<entt::entity>& pag
 		}
 		if (ecs.hasComponent<ecs::CDrawStyle>(e)) {
 			const auto& s = ecs.getComponent<ecs::CDrawStyle>(e);
-			if (s.fillA < 0.999f || s.strokeA < 0.999f) {
+			// Only a channel that paints can be transparent: a stroke-only
+			// outline carries fillA 0 and prints no fill.
+			if ((s.hasFill && s.fillA < 0.999f) || (s.hasStroke && s.strokeA < 0.999f)) {
 				push("draw style opacity is not flattened for PDF/X-1a", e, pageIndex);
 			}
 		}
