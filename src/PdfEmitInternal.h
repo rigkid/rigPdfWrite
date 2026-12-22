@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "ColorIcc.h"
+#include "InkSetup.h"
 #include "PdfEmit.h"
 
 class PDFPage;
@@ -76,6 +77,8 @@ struct ColorSlot {
 };
 
 struct PdfEmitState {
+	/// Document Ink Manager rules (alias / to-process); null when none. Export-time only.
+	const ecs::CInkSetup* inkSetup = nullptr;
 	bool forceDeviceCmyk = false;
 	bool tagUntaggedRgb = false;
 	std::string srcIccPath;

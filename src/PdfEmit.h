@@ -46,6 +46,9 @@ struct PdfExportOptions {
 	bool compressStreams = true;
 	/// When true, missing fonts fail the write and no file is left behind.
 	bool strictFonts = false;
+	/// Print every spot ink as its CMYK equivalent for this export (on top of the document's
+	/// Ink Manager rules). The document and its swatches stay unchanged.
+	bool convertSpotsToProcess = false;
 	/// Host-authored layer tags to omit (e.g. POD/Press: guide, proof).
 	std::vector<std::string> omitLayerTags;
 };

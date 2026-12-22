@@ -351,6 +351,14 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 	applyExportToProject(ecs, opts);
 
 	detail::PdfEmitState state;
+	ecs::CInkSetup exportInks;
+	if (const auto* docInks = color::findInkSetup(ecs.registry())) {
+		exportInks = *docInks;
+	}
+	if (opts.convertSpotsToProcess) {
+		exportInks.allToProcess = true;
+	}
+	state.inkSetup = exportInks.empty() ? nullptr : &exportInks;
 	state.forceDeviceCmyk = detail::wantsPdfX1a(opts);
 	state.tagUntaggedRgb = detail::wantsPdfX4(opts);
 	state.srcIccPath = opts.untaggedRgbProfilePath;

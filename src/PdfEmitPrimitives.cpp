@@ -819,7 +819,10 @@ void fromColor(ColorSlot& slot, const ecs::CColor& color, const PdfEmitState& st
 	slot.y = color.cmyk.z;
 	slot.k = color.cmyk.w;
 	slot.useCmyk = (color.cmyk.x + color.cmyk.y + color.cmyk.z + color.cmyk.w) > 0.f;
-	if (state.forceDeviceCmyk && !slot.useCmyk && color.ink.empty()) {
+	// Ink Manager: aliases and "to process" decide the plate before any colour maths.
+	const color::InkTarget target = color::resolveInk(state.inkSetup, color.ink);
+	const bool convertedSpot = !color.ink.empty() && !target.spot;
+	if (!slot.useCmyk && !target.spot && (state.forceDeviceCmyk || convertedSpot)) {
 		const glm::vec4 cmyk = convertRgbSlotToCmyk(slot.r, slot.g, slot.b, state);
 		slot.c = cmyk.x;
 		slot.m = cmyk.y;
@@ -827,8 +830,8 @@ void fromColor(ColorSlot& slot, const ecs::CColor& color, const PdfEmitState& st
 		slot.k = cmyk.w;
 		slot.useCmyk = true;
 	}
-	slot.ink = color.ink;
-	slot.spot = !color.ink.empty();
+	slot.ink = target.ink;
+	slot.spot = target.spot;
 	slot.overprintFill = color.overprintFill;
 	slot.overprintStroke = color.overprintStroke;
 }
