@@ -818,7 +818,9 @@ void fromColor(ColorSlot& slot, const ecs::CColor& color, const PdfEmitState& st
 	slot.m = color.cmyk.y;
 	slot.y = color.cmyk.z;
 	slot.k = color.cmyk.w;
-	slot.useCmyk = (color.cmyk.x + color.cmyk.y + color.cmyk.z + color.cmyk.w) > 0.f;
+	// A CMYK-authored colour is DeviceCMYK even at 0,0,0,0 (paper white).
+	slot.useCmyk = color.model == static_cast<int>(ecs::ColorModel::CMYK) ||
+				   (color.cmyk.x + color.cmyk.y + color.cmyk.z + color.cmyk.w) > 0.f;
 	// Ink Manager: aliases and "to process" decide the plate before any colour maths.
 	const color::InkTarget target = color::resolveInk(state.inkSetup, color.ink);
 	const bool convertedSpot = !color.ink.empty() && !target.spot;
