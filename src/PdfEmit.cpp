@@ -381,8 +381,10 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 
 	const auto sheets = detail::buildSheets(ecs, pages, opts.spreads);
 
+	const bool emitSlug = opts.includeSlug || detail::wantsMarks(opts);
 	auto emitPageContent = [&](PageContentContext* cxt, PDFPage* pdfPage, entt::entity pageEntity,
-							   const detail::PageMap& map, bool spanningNeighbours) {
+							   const detail::PageMap& map, const detail::PageMap& sheetMap,
+							   const ecs::CPage& combinedSheet, bool spanningNeighbours) {
 		if (pageEntity == entt::null || !ecs.hasComponent<ecs::CPage>(pageEntity)) {
 			return;
 		}
@@ -393,6 +395,7 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 			glm::mat4 matrix{1.f};
 		};
 		std::vector<Paint> paints;
+		std::vector<Paint> slugPaints;
 		const auto walk =
 			spanningNeighbours ? layout::spreadPaintsForPage(ecs, pageEntity, false) : [&]() {
 				std::vector<layout::SpreadPaintItem> own;
@@ -407,24 +410,43 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 				detail::omittedByLayerTag(ecs, item.entity, opts)) {
 				continue;
 			}
+			const bool isSlugItem = layout::entityHasTag(ecs, item.entity, "cover-slug") ||
+									layout::entityHasTag(ecs, item.entity, "slug");
+			if (isSlugItem) {
+				if (!emitSlug || item.shiftX != 0.f) {
+					continue;
+				}
+				glm::mat4 m = detail::pageLocalMatrix(ecs, item.entity, item.parent);
+				slugPaints.push_back({item.entity, item.parent, m});
+				continue;
+			}
 			glm::mat4 m = detail::pageLocalMatrix(ecs, item.entity, item.parent);
 			if (item.shiftX != 0.f) {
 				m = shiftPageMatrix(item.shiftX) * m;
 			}
 			paints.push_back({item.entity, item.parent, m});
 		}
-		if (paints.empty()) {
-			return;
+		if (!paints.empty()) {
+			const auto& sheet = ecs.getComponent<ecs::CPage>(pageEntity);
+			detail::clipToPageBleed(cxt, map, sheet);
+			for (const auto& paint : paints) {
+				detail::emitEntityPrimitives(cxt, pdfPage, pdfWriter, ecs, paint.entity,
+											 paint.matrix, map, state);
+				detail::emitEntityText(pdfWriter, cxt, pdfPage, ecs, paint.entity, paint.matrix,
+									   map, state, paint.parent, faces);
+			}
+			cxt->Q();
 		}
-		const auto& sheet = ecs.getComponent<ecs::CPage>(pageEntity);
-		detail::clipToPageBleed(cxt, map, sheet);
-		for (const auto& paint : paints) {
-			detail::emitEntityPrimitives(cxt, pdfPage, pdfWriter, ecs, paint.entity, paint.matrix,
-										 map, state);
-			detail::emitEntityText(pdfWriter, cxt, pdfPage, ecs, paint.entity, paint.matrix, map,
-								   state, paint.parent, faces);
+		if (!slugPaints.empty()) {
+			detail::clipToPageSlug(cxt, sheetMap, combinedSheet);
+			for (const auto& paint : slugPaints) {
+				detail::emitEntityPrimitives(cxt, pdfPage, pdfWriter, ecs, paint.entity,
+											 paint.matrix, map, state);
+				detail::emitEntityText(pdfWriter, cxt, pdfPage, ecs, paint.entity, paint.matrix,
+									   map, state, paint.parent, faces);
+			}
+			cxt->Q();
 		}
-		cxt->Q();
 	};
 
 	for (const auto& sheet : sheets) {
@@ -505,11 +527,15 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 			// Same clip-and-borrow path as POD singles: without the borrow,
 			// bleed clip would delete the right half of a verso-parented frame.
 			for (size_t i = 0; i < sheet.panels.size(); ++i) {
-				emitPageContent(cxt, pdfPage, sheet.panels[i], panelMaps[i], true);
+				emitPageContent(cxt, pdfPage, sheet.panels[i], panelMaps[i], map, combined, true);
 			}
 			if (opts.cropMarks) {
+				const double bleedB = static_cast<double>(combined.bleedBottom) * map.k;
+				const double bleedT = static_cast<double>(combined.bleedTop) * map.k;
 				for (const double x : foldX) {
-					detail::emitSpineMarks(cxt, map, x);
+					detail::emitSpineMarks(cxt, map, x, bleedB, bleedT,
+										   static_cast<double>(opts.markOffsetPt),
+										   static_cast<double>(opts.markLengthPt));
 				}
 			}
 			std::string names;
@@ -545,7 +571,7 @@ PdfWriteResult writeFile(MEcs& ecs, const std::string& path, const PdfExportOpti
 					{"page_context", "StartPageContentContext failed", {}, -1});
 				return result;
 			}
-			emitPageContent(cxt, pdfPage, primary, map, true);
+			emitPageContent(cxt, pdfPage, primary, map, map, combined, true);
 			char label[160];
 			std::snprintf(label, sizeof(label), "%s  %s",
 						  std::filesystem::path(path).filename().string().c_str(),

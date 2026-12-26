@@ -105,8 +105,8 @@ bool wantsPdfX4(const PdfExportOptions& opts) {
 }
 
 bool hidden(MEcs& ecs, entt::entity entity) {
-	// Match the reader: document-layer visibility and per-item CLayer.
-	return !layout::layerVisible(ecs, entity);
+	// Match the reader: document-layer visibility, Print Layer, and per-item CLayer.
+	return !layout::layerVisible(ecs, entity) || !layout::documentLayerPrintable(ecs, entity);
 }
 
 bool omittedByLayerTag(MEcs& ecs, entt::entity entity, const PdfExportOptions& opts) {

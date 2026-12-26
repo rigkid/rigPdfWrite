@@ -150,10 +150,13 @@ void emitEntityText(PDFWriter& pdf, PageContentContext* cxt, PDFPage* page, MEcs
 					PdfEmitState& state, entt::entity parentPage, TextFaceCache& faces);
 
 // PdfEmitMarks.cpp
+bool wantsMarks(const PdfExportOptions& opts);
 void ensureMarkSlug(ecs::CPage& page, const PdfExportOptions& opts);
 void setPageBoxes(PDFPage* pdfPage, const ecs::CPage& page, const PageMap& map);
 void clipToPageBleed(PageContentContext* cxt, const PageMap& map, const ecs::CPage& page);
-void emitSpineMarks(PageContentContext* cxt, const PageMap& map, double leftTrimW);
+void clipToPageSlug(PageContentContext* cxt, const PageMap& map, const ecs::CPage& page);
+void emitSpineMarks(PageContentContext* cxt, const PageMap& map, double leftTrimW, double bleedB,
+					double bleedT, double offset, double length);
 void emitPrinterMarks(PageContentContext* cxt, PDFWriter& pdf, const ecs::CPage& page,
 					  const PageMap& map, const PdfExportOptions& opts, const std::string& info);
 

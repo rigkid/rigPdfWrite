@@ -32,6 +32,9 @@ struct PdfExportOptions {
 	bool registrationMarks = false;
 	bool colorBars = false;
 	bool pageInfo = true;
+	/// Include the document's slug area and slug items even when no printer marks are enabled.
+	bool includeSlug = false;
+	/// Gap from the outer bleed edge to the start of crop, bleed, and fold marks.
 	float markOffsetPt = 6.f;
 	float markLengthPt = 18.f;
 	std::string pdfX;
